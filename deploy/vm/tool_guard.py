@@ -37,6 +37,7 @@ ALLOWED_SUBCOMMANDS = frozenset(
         "settings",
         "login-check",
         "research",
+        "research-brief",
         "init-research",
         "simulate",
         "result",
@@ -192,6 +193,7 @@ SUBCOMMAND_OPTIONS = {
     "login-check": {},
     "init-research": {},
     "research": {"--mode": True},
+    "research-brief": {"--top": True, "--recent": True},
     "simulate": {
         "--limit": True,
         "--current-run": False,

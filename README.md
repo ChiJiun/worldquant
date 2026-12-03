@@ -281,6 +281,22 @@ C:\Users\USER\anaconda3\python.exe -m app research --mode auto
 
 這個指令只會回報狀態，不是主工作流入口。
 
+研究員每輪開頭讀的精簡摘要（只讀、不打 API）：
+
+```powershell
+C:\Users\USER\anaconda3\python.exe -m app research-brief
+C:\Users\USER\anaconda3\python.exe -m app research-brief --top 20 --recent 5
+```
+
+輸出一份有上限的 JSON，取代整份讀 `family_memory.json` 與 `experiment_decisions.jsonl`（研究跑久了會到 MB 等級）：
+
+- `global_best`、`top_families`：依 live best fitness 排序的前 `--top` 個 family（預設 10），含狀態、前三個 failure mode、best candidate 與最新 lesson；best 是 mock 的 family 排在沒有結果的那一組，並標 `source: mock`。
+- `saturated_families`：有已送出 alpha，或有已通過 alpha 的 BRAIN self-correlation 快取 >= 0.7（與 `select-alphas` 同一門檻）的 family，列前 `--top` 個並給總數 `saturated_family_count`。`submitted_alphas.csv` 沒有 `family` 欄時，先用 alpha id 對 `passed_alphas.csv` 與 family memory 的 live candidates（best 與 recent），對不到再用去掉所有空白的 expression 比對；對到多個 family 時每個都算一次，都對不到就歸在 `submitted`。`passed_alphas.csv` 的 `source=mock` 列與 family memory 的 mock candidate 不算。
+- `stopped_families`：依 `tested_variants` 由多到少最多列 50 個，總數在 `stopped_family_count`。
+- `recent_decisions`、`recent_lessons`：最新 `--recent` 筆（預設 10），兩者都由新到舊；`experiment_decisions.jsonl` 裡不是 JSON 物件的行略過並計入 `decisions_skipped_lines`；`vs_parent` 是 `latest_vs_parent` 的 `verdict`，沒有比較時是它的 `status`（例如 `no_parent_recorded`）。
+- 大小上限：`--top`、`--recent` 只接受 1–100；expression 與 lesson 文字超過 2000 字元會截斷並標 `...[truncated N chars]`。研究員把飽和與 stopped 的 family 當成不再盲目微調的範圍（相當於禁區）。
+- `correlation_cache`：快取狀態（`ok` / `missing` / `corrupt` / `stale_version`）與筆數；不是 `ok` 時飽和判斷只看已送出的 alpha。
+
 檢查設定，不印出帳密：
 
 ```powershell

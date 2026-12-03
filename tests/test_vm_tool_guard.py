@@ -50,6 +50,7 @@ def _decide(config, repo: Path, tool: str, tool_input: dict, cwd: str | None = N
     [
         f"{PY} -m app settings",
         f"{PY} -m app research --mode auto",
+        f"{PY} -m app research-brief --top 5 --recent 3",
         f"{PY} -m app attribute --candidate-id A_settings_001 --result-id abc123",
         f"{PY} -m app validate-candidate --candidate-id A.1 --refresh",
         f"{PY} -m app fetch-correlations --refresh --limit 20",
