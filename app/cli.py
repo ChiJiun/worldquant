@@ -9,7 +9,7 @@ import requests
 
 from app.api import RateLimiter, build_client
 from app.attribution import build_attribution
-from app.brief import DEFAULT_RECENT, DEFAULT_TOP, build_research_brief
+from app.brief import DEFAULT_RECENT, DEFAULT_TOP, MAX_LIMIT, build_research_brief
 from app.config import Settings
 from app.correlations import fetch_correlations
 from app.logging_utils import configure_logging
@@ -108,8 +108,8 @@ def make_parser() -> argparse.ArgumentParser:
         "research-brief",
         help="Print a bounded JSON digest of research memory for the per-round state read (read-only, no API calls)",
     )
-    brief.add_argument("--top", type=int, default=DEFAULT_TOP, help=f"Families listed in top_families / saturated_families (default {DEFAULT_TOP})")
-    brief.add_argument("--recent", type=int, default=DEFAULT_RECENT, help=f"Latest decisions and lessons listed (default {DEFAULT_RECENT})")
+    brief.add_argument("--top", type=int, default=DEFAULT_TOP, help=f"Families listed in top_families / saturated_families, 1-{MAX_LIMIT} (default {DEFAULT_TOP})")
+    brief.add_argument("--recent", type=int, default=DEFAULT_RECENT, help=f"Latest decisions and lessons listed, newest first, 1-{MAX_LIMIT} (default {DEFAULT_RECENT})")
 
     subparsers.add_parser("settings", help="Print non-secret effective settings")
 

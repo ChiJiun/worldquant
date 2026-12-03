@@ -58,9 +58,14 @@ Start every round with the read-only brief (no API calls):
 C:\Users\USER\anaconda3\python.exe -m app research-brief
 ```
 
-It condenses research memory into one bounded JSON: `global_best`, `top_families` (best live fitness first, with status, failure modes, best candidate and latest lesson), `saturated_families` (families with a submitted alpha or a passed alpha whose cached BRAIN self-correlation is at or above 0.7; do not spend a round tuning these unless the change targets decorrelation), `stopped_families`, `recent_decisions` and `recent_lessons`. `--top` and `--recent` (default 10) widen the lists. `family_memory.json` and `experiment_decisions.jsonl` are megabytes once research has run for a while, so do not read them whole; open them only to look up a specific family or candidate the brief points to.
+It condenses research memory into one JSON of bounded size: `global_best`, `top_families` (best live fitness first, with status, failure modes, best candidate and latest lesson), `saturated_families` (families with a submitted alpha or a passed alpha whose cached BRAIN self-correlation is at or above 0.7; do not spend a round tuning these unless the change targets decorrelation), `stopped_families` (most-tested first), `recent_decisions` and `recent_lessons` (both newest first). Treat saturated and stopped families as off limits for blind tuning. `--top` and `--recent` (default 10, at most 100) widen the lists; expressions and lesson texts longer than 2000 characters are cut and marked `...[truncated N chars]`. `family_memory.json` and `experiment_decisions.jsonl` are megabytes once research has run for a while, so do not read them whole; open them only to look up a specific family or candidate the brief points to.
 
-The full state, for those lookups:
+Also read every round (small files):
+
+- `config/fields.json` (the only fields and operators an expression may use)
+- `data/candidates.jsonl`
+
+The full state, for lookups the brief points to (the first two grow large; open the rest when needed):
 
 - `research/state/family_memory.json`
 - `research/logs/experiment_decisions.jsonl`
@@ -69,8 +74,6 @@ The full state, for those lookups:
 - `research/logs/failed_alphas.csv`
 - `outputs/simulate_results.jsonl`
 - `outputs/simulate_errors.jsonl`
-- `data/candidates.jsonl`
-- `config/fields.json`
 
 If `research/` is missing, run:
 

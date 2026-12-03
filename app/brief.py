@@ -36,27 +36,36 @@ from app.selection import (
 DEFAULT_TOP = 10
 DEFAULT_RECENT = 10
 MAX_STOPPED_LISTED = 50
+# Upper bound for --top / --recent, so the brief stays a bounded read.
+MAX_LIMIT = 100
+# Longer expressions and lesson texts are cut to this many characters (and marked) in the brief.
+MAX_TEXT = 2000
 # Family ``load_submitted_alpha_records`` gives a submitted_alphas.csv row without a family column.
 UNKNOWN_SUBMITTED_FAMILY = "submitted"
 METRIC_NAMES = ("sharpe", "fitness", "returns", "drawdown", "turnover")
 
 
 def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: int = DEFAULT_RECENT) -> Dict[str, Any]:
-    if top < 1 or recent < 1:
-        raise ValueError("--top and --recent must be at least 1")
+    if not (1 <= top <= MAX_LIMIT and 1 <= recent <= MAX_LIMIT):
+        raise ValueError(f"--top and --recent must be between 1 and {MAX_LIMIT}")
     paths = research_paths(research_dir)
     memory = _load_memory(_existing_family_memory_path(research_dir, paths.family_memory))
     families = memory.get("families") if isinstance(memory.get("families"), dict) else {}
     families = {str(name): family for name, family in families.items() if isinstance(family, dict)}
 
-    saturation, cache_status, cached = _saturation_by_family(research_dir, paths.alpha_correlations)
+    saturation, cache_status, cached = _saturation_by_family(research_dir, paths.alpha_correlations, families)
     decisions, skipped_lines = _recent_decisions(paths.experiment_decisions, recent)
 
     ranked = sorted(families.items(), key=lambda item: _rank_key(item[1]), reverse=True)
-    stopped = [(name, family) for name, family in families.items() if family.get("status") == "stopped"]
+    # Most-tested stopped families first: when more than MAX_STOPPED_LISTED are stopped, the ones cut
+    # are the ones the least research went into (family_memory.json itself is sorted by name).
+    stopped = sorted(
+        ((name, family) for name, family in families.items() if family.get("status") == "stopped"),
+        key=lambda item: (-(_number(item[1].get("tested_variants")) or 0.0), item[0]),
+    )
     saturated = sorted(
         saturation.items(),
-        key=lambda item: (item[1]["self_corr_blocked"], item[1]["submitted"], item[1]["max_self_corr"] or 0.0),
+        key=lambda item: (item[1]["self_corr_blocked"], item[1]["submitted"], item[1]["max_self_corr"] or 0.0, item[0]),
         reverse=True,
     )
     lessons = memory.get("lessons") if isinstance(memory.get("lessons"), list) else []
@@ -73,7 +82,7 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
         "stopped_families": [_stopped_summary(name, family) for name, family in stopped[:MAX_STOPPED_LISTED]],
         "recent_decisions": decisions,
         "decisions_skipped_lines": skipped_lines,
-        "recent_lessons": [_compact_lesson(item) for item in lessons[-recent:] if isinstance(item, dict)],
+        "recent_lessons": [_compact_lesson(item) for item in reversed(lessons[-recent:]) if isinstance(item, dict)],
         "correlation_cache": {
             "status": cache_status,
             "cached_alphas": cached,
@@ -97,8 +106,8 @@ def _family_summary(name: str, family: Dict[str, Any], saturation: Optional[Dict
     return {
         "family": name,
         "status": family.get("status"),
-        "tested_variants": family.get("tested_variants"),
-        "consecutive_no_improvement": family.get("consecutive_no_improvement"),
+        "tested_variants": _number(family.get("tested_variants")),
+        "consecutive_no_improvement": _number(family.get("consecutive_no_improvement")),
         "top_failure_modes": _top_failure_modes(family, 3),
         "best": _compact_candidate(family.get("best_candidate")),
         "latest_lesson": _compact_lesson(latest_lesson) if latest_lesson else None,
@@ -110,7 +119,7 @@ def _stopped_summary(name: str, family: Dict[str, Any]) -> Dict[str, Any]:
     modes = _top_failure_modes(family, 1)
     return {
         "family": name,
-        "tested_variants": family.get("tested_variants"),
+        "tested_variants": _number(family.get("tested_variants")),
         "dominant_failure": modes[0][0] if modes else None,
     }
 
@@ -130,7 +139,7 @@ def _compact_candidate(candidate: Any) -> Optional[Dict[str, Any]]:
         "candidate_id": candidate.get("candidate_id"),
         "family": candidate.get("family"),
         "result_id": candidate.get("result_id"),
-        "expression": candidate.get("expression"),
+        "expression": _text(candidate.get("expression")),
         "decision": candidate.get("decision"),
         "dominant_bottleneck": candidate.get("dominant_bottleneck"),
         "metrics": {name: _number(metrics.get(name)) for name in METRIC_NAMES},
@@ -145,8 +154,8 @@ def _compact_lesson(lesson: Dict[str, Any]) -> Dict[str, Any]:
         "family": lesson.get("family"),
         "candidate_id": lesson.get("candidate_id"),
         "changed_dimension": lesson.get("changed_dimension"),
-        "summary": lesson.get("summary"),
-        "next_use": lesson.get("next_use"),
+        "summary": _text(lesson.get("summary")),
+        "next_use": _text(lesson.get("next_use")),
     }
 
 
@@ -185,53 +194,96 @@ def _compact_decision(row: Dict[str, Any]) -> Dict[str, Any]:
         "changed_dimension": metadata.get("changed_dimension"),
         "decision": row.get("decision"),
         "dominant_bottleneck": row.get("dominant_bottleneck"),
-        "vs_parent": vs_parent.get("verdict") if isinstance(vs_parent, dict) else None,
+        # The recorder writes {"status": "no_parent_recorded" | "parent_not_found"} when it could not compare.
+        "vs_parent": (vs_parent.get("verdict") or vs_parent.get("status")) if isinstance(vs_parent, dict) else None,
         "source": row.get("source"),
         "metrics": {name: _number(metrics.get(name)) for name in ("sharpe", "fitness", "turnover")},
     }
 
 
-def _saturation_by_family(research_dir: Path, cache_path: Path) -> Tuple[Dict[str, Dict[str, Any]], str, int]:
+def _saturation_by_family(
+    research_dir: Path, cache_path: Path, families: Dict[str, Dict[str, Any]]
+) -> Tuple[Dict[str, Dict[str, Any]], str, int]:
     """Per family: live passed alphas, submitted alphas and passed alphas BRAIN self-correlation blocks.
 
     A family is listed once it has a submitted alpha or a passed alpha whose cached self-correlation max
     reaches ``SELF_CORRELATION_THRESHOLD`` (the same gate ``select-alphas`` applies). Passed alphas
     without a cached correlation are counted in ``passed`` only.
+
+    ``submitted_alphas.csv`` is hand-maintained and usually has no ``family`` column. Such a row is
+    matched by alpha id against ``passed_alphas.csv`` and the live candidates in family memory (best and
+    recent); failing that, by its expression with all whitespace removed. A row that matches several
+    families counts toward each of them; a row that matches none stays under ``submitted``.
     """
     cache_status, _ = inspect_correlation_cache(cache_path)
     cache = load_correlation_cache(cache_path)
     stats: Dict[str, Dict[str, Any]] = defaultdict(
         lambda: {"passed": 0, "submitted": 0, "self_corr_blocked": 0, "max_self_corr": None}
     )
+    families_by_id: Dict[str, set] = defaultdict(set)
+    families_by_expression: Dict[str, set] = defaultdict(set)
+    for name, family in families.items():
+        for snapshot in _family_snapshots(family):
+            _index_candidate(families_by_id, families_by_expression, name, snapshot.get("result_id"), snapshot.get("expression"))
+
     seen: set = set()
-    family_of_alpha: Dict[str, str] = {}
     for record in load_passed_alpha_records(passed_alphas_path(research_dir)):
-        family_of_alpha.setdefault(record.alpha_id, record.family)
+        _index_candidate(families_by_id, families_by_expression, record.family, record.alpha_id, record.expression)
         key = (record.family, record.alpha_id)
         if key in seen:
             continue
         seen.add(key)
         entry = stats[record.family]
         entry["passed"] += 1
-        value = self_correlation_max(cache, record.alpha_id) if cache else None
+        value = _number(self_correlation_max(cache, record.alpha_id)) if cache else None
         if value is None:
             continue
         entry["max_self_corr"] = value if entry["max_self_corr"] is None else max(entry["max_self_corr"], value)
         if value >= SELF_CORRELATION_THRESHOLD:
             entry["self_corr_blocked"] += 1
+
     for record in load_submitted_alpha_records(submitted_alphas_path(research_dir)):
-        # submitted_alphas.csv is hand-maintained and often has no family column; the loader then
-        # files the row under "submitted", so take the family from passed_alphas.csv when it knows the id.
-        family = record.family
-        if family == UNKNOWN_SUBMITTED_FAMILY:
-            family = family_of_alpha.get(record.alpha_id, family)
-        stats[family]["submitted"] += 1
+        targets = {record.family}
+        if record.family == UNKNOWN_SUBMITTED_FAMILY:
+            targets = (
+                families_by_id.get(record.alpha_id)
+                or families_by_expression.get(_expression_key(record.expression))
+                or {UNKNOWN_SUBMITTED_FAMILY}
+            )
+        for family in targets:
+            stats[family]["submitted"] += 1
     saturated = {
         family: dict(entry)
         for family, entry in stats.items()
         if entry["submitted"] > 0 or entry["self_corr_blocked"] > 0
     }
     return saturated, cache_status, len(cache)
+
+
+def _family_snapshots(family: Dict[str, Any]) -> List[Dict[str, Any]]:
+    recent = family.get("recent_candidates") if isinstance(family.get("recent_candidates"), list) else []
+    snapshots = [family.get("best_candidate"), *recent]
+    return [item for item in snapshots if isinstance(item, dict) and not _is_mock_candidate(item)]
+
+
+def _index_candidate(by_id: Dict[str, set], by_expression: Dict[str, set], family: str, alpha_id: Any, expression: Any) -> None:
+    alpha_key = str(alpha_id or "").strip()
+    if alpha_key:
+        by_id[alpha_key].add(family)
+    expression_key = _expression_key(expression)
+    if expression_key:
+        by_expression[expression_key].add(family)
+
+
+def _expression_key(expression: Any) -> str:
+    return "".join(str(expression or "").split())
+
+
+def _text(value: Any) -> Any:
+    """Cut a long string to MAX_TEXT characters and say how much was dropped; other values pass through."""
+    if not isinstance(value, str) or len(value) <= MAX_TEXT:
+        return value
+    return f"{value[:MAX_TEXT]}...[truncated {len(value) - MAX_TEXT} chars]"
 
 
 def _number(value: Any) -> Optional[float]:
