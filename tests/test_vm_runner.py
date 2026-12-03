@@ -82,11 +82,15 @@ elif mode == "simulate-twice":
         tool_call("Bash", {"command": python + " -m app simulate --limit 1 --current-run"})
 # modes "no-hook" / "no-hook-exit1": pretend the hook is not wired and call nothing
 
+# modes "limit" / "limit0": a usage limit before any tool call, JSON error with one turn
+
 result = {"result": "ok", "subtype": "success", "is_error": False, "num_turns": 3}
 if mode in ("error-json", "no-hook-exit1"):
     result.update({"subtype": "error_max_turns", "is_error": True})
+if mode in ("limit", "limit0"):
+    result.update({"result": "usage limit reached", "is_error": True, "num_turns": 1})
 print(json.dumps(result))
-sys.exit({"exit1": 1, "no-hook-exit1": 1, "exit3": 3}.get(mode, 0))
+sys.exit({"exit1": 1, "no-hook-exit1": 1, "exit3": 3, "limit": 1}.get(mode, 0))
 '''
 
 
@@ -362,6 +366,7 @@ def test_unavailable_claude_stops_the_loop_after_the_hour_limit(sandbox: Sandbox
     assert result.returncode == 1
     assert "before any tool call for 3 hours" in (sandbox.stop_text() or "")
     assert sandbox.failures() is None
+    assert sandbox.unavailable_since() is None  # deleting STOP restarts the clock
 
 
 def test_unavailable_below_the_hour_limit_keeps_the_loop_running(sandbox: Sandbox) -> None:
@@ -382,13 +387,49 @@ def test_a_round_that_starts_clears_the_unavailable_marker(sandbox: Sandbox, mod
     assert sandbox.unavailable_since() is None
 
 
-def test_a_corrupt_unavailable_marker_restarts_the_clock(sandbox: Sandbox) -> None:
+@pytest.mark.parametrize("content", ["x", "09", "0000", ""])
+def test_a_corrupt_unavailable_marker_restarts_the_clock(sandbox: Sandbox, content: str) -> None:
     assert sandbox.run().returncode == 0
-    (sandbox.state / "claude_unavailable_since").write_text("x\n", encoding="utf-8")
+    (sandbox.state / "claude_unavailable_since").write_text(content + "\n", encoding="utf-8")
 
-    assert sandbox.run(FAKE_CLAUDE_ROUND="crash", WQ_RUNNER_MAX_UNAVAILABLE_HOURS="1").returncode == 1
+    result = sandbox.run(FAKE_CLAUDE_ROUND="crash", WQ_RUNNER_MAX_UNAVAILABLE_HOURS="1")
+
+    assert result.returncode == 1
+    assert "unavailable: round" in result.stderr
     assert sandbox.stop_text() is None
-    assert (sandbox.unavailable_since() or "").isdigit()
+    since = sandbox.unavailable_since() or ""
+    assert since.isdigit() and not since.startswith("0")
+
+
+@pytest.mark.parametrize("mode", ["limit", "limit0"])
+def test_a_usage_limit_error_result_is_retried_without_counting(sandbox: Sandbox, mode: str) -> None:
+    assert sandbox.run().returncode == 0
+    result = sandbox.run(FAKE_CLAUDE_ROUND=mode, WQ_RUNNER_MAX_FAILURES="1")
+
+    assert result.returncode == 1
+    assert "unavailable: round" in result.stderr
+    assert sandbox.failures() is None
+    assert sandbox.stop_text() is None
+    assert list(sandbox.state.glob("guard-verified-*"))
+
+
+@pytest.mark.parametrize("mode", ["limit", "crash"])
+def test_a_usage_limit_during_the_self_test_is_retried(sandbox: Sandbox, mode: str) -> None:
+    result = sandbox.run(FAKE_CLAUDE_SELFTEST=mode)
+
+    assert result.returncode == 1
+    assert "unavailable: selftest" in result.stderr
+    assert sandbox.stop_text() is None
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_self_test_failing_after_turns_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
+    result = sandbox.run(FAKE_CLAUDE_SELFTEST="no-hook-exit1")
+
+    assert result.returncode == 4
+    assert "self-test failed" in (sandbox.stop_text() or "")
+    assert sandbox.unavailable_since() is None
+    assert not list(sandbox.state.glob("guard-verified-*"))
 
 
 def test_self_test_blocks_simulate(sandbox: Sandbox) -> None:
