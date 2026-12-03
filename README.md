@@ -281,6 +281,20 @@ C:\Users\USER\anaconda3\python.exe -m app research --mode auto
 
 這個指令只會回報狀態，不是主工作流入口。
 
+研究員每輪開頭讀的精簡摘要（只讀、不打 API）：
+
+```powershell
+C:\Users\USER\anaconda3\python.exe -m app research-brief
+C:\Users\USER\anaconda3\python.exe -m app research-brief --top 20 --recent 5
+```
+
+輸出一份有上限的 JSON，取代整份讀 `family_memory.json` 與 `experiment_decisions.jsonl`（研究跑久了會到 MB 等級）：
+
+- `global_best`、`top_families`：依 live best fitness 排序的前 `--top` 個 family（預設 10），含狀態、前三個 failure mode、best candidate 與最新 lesson；best 是 mock 的 family 排在沒有結果的那一組，並標 `source: mock`。
+- `saturated_families`：有已送出 alpha，或有已通過 alpha 的 BRAIN self-correlation 快取 >= 0.7（與 `select-alphas` 同一門檻）的 family，列前 `--top` 個並給總數 `saturated_family_count`。`submitted_alphas.csv` 沒有 `family` 欄時，用 `passed_alphas.csv` 同一個 alpha id 的 family；對不到就歸在 `submitted`。`passed_alphas.csv` 的 `source=mock` 列不算。
+- `stopped_families`（最多 50 個）、`recent_decisions`、`recent_lessons`：最新 `--recent` 筆（預設 10），decisions 由新到舊；`experiment_decisions.jsonl` 裡不是 JSON 物件的行略過並計入 `decisions_skipped_lines`。
+- `correlation_cache`：快取狀態（`ok` / `missing` / `corrupt` / `stale_version`）與筆數；不是 `ok` 時飽和判斷只看已送出的 alpha。
+
 檢查設定，不印出帳密：
 
 ```powershell
