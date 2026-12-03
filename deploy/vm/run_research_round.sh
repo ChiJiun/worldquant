@@ -39,6 +39,10 @@ MODEL="${WQ_RUNNER_MODEL:-}"
 ROUND_TIMEOUT="${WQ_RUNNER_TIMEOUT:-45m}"
 MAX_TURNS="${WQ_RUNNER_MAX_TURNS:-80}"
 MAX_FAILURES="${WQ_RUNNER_MAX_FAILURES:-3}"
+# Claude failing before any tool call (usage limit reached, logged out, network)
+# is retried by the next scheduled run; the loop only stops once it has lasted
+# this long. The default outlasts a weekly usage limit.
+MAX_UNAVAILABLE_HOURS="${WQ_RUNNER_MAX_UNAVAILABLE_HOURS:-192}"
 KEEP_LOGS="${WQ_RUNNER_KEEP_LOGS:-200}"
 BASH_TIMEOUT_MS="${WQ_RUNNER_BASH_TIMEOUT_MS:-900000}"
 STATE_DIR="${WQ_RUNNER_STATE_DIR:-$REPO_DIR/logs/agent}"
@@ -47,6 +51,7 @@ GUARD="$REPO_DIR/deploy/vm/tool_guard.py"
 mkdir -p "$STATE_DIR" || exit 2
 STOP_FILE="$STATE_DIR/STOP"
 FAIL_FILE="$STATE_DIR/consecutive_failures"
+UNAVAILABLE_FILE="$STATE_DIR/claude_unavailable_since"
 
 log() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$STATE_DIR/runner.log" >&2
@@ -58,7 +63,7 @@ if [ -e "$STOP_FILE" ]; then
   exit 0
 fi
 
-for name in MAX_TURNS MAX_FAILURES KEEP_LOGS BASH_TIMEOUT_MS; do
+for name in MAX_TURNS MAX_FAILURES MAX_UNAVAILABLE_HOURS KEEP_LOGS BASH_TIMEOUT_MS; do
   case "${!name}" in
     '' | *[!0-9]* | 0)
       log "error: WQ_RUNNER_$name must be a positive integer, got '${!name}'"
@@ -227,6 +232,8 @@ count_lines() {
 # record_failure <description>: count it and stop the loop at the limit.
 record_failure() {
   local previous failures
+  # Claude did start, so it is available again.
+  rm -f "$UNAVAILABLE_FILE"
   previous="$(cat "$FAIL_FILE" 2>/dev/null)"
   case "$previous" in
     '' | *[!0-9]*) previous=0 ;;
@@ -236,6 +243,27 @@ record_failure() {
   log "fail: $1 consecutive_failures=$failures"
   if [ "$failures" -ge "$MAX_FAILURES" ]; then
     stop_loop "stopped after $failures consecutive failures (last: $1); fix the cause, then delete this file"
+  fi
+}
+
+# record_unavailable <description>: Claude failed before any tool call (usage
+# limit reached, not logged in, network, hung before the first call). Nothing
+# ran, so it does not count toward MAX_FAILURES and the next scheduled run
+# simply tries again; the loop stops only after MAX_UNAVAILABLE_HOURS of it.
+record_unavailable() {
+  local now since hours
+  now="$(date +%s)"
+  since="$(cat "$UNAVAILABLE_FILE" 2>/dev/null)"
+  case "$since" in
+    '' | *[!0-9]*)
+      since="$now"
+      echo "$since" >"$UNAVAILABLE_FILE"
+      ;;
+  esac
+  hours=$(((now - since) / 3600))
+  log "unavailable: $1 unavailable_hours=$hours"
+  if [ "$hours" -ge "$MAX_UNAVAILABLE_HOURS" ]; then
+    stop_loop "claude failed before any tool call for $hours hours (last: $1); check the login and usage limits, then delete this file and $UNAVAILABLE_FILE"
   fi
 }
 
@@ -262,11 +290,12 @@ if [ ! -e "$verified" ]; then
   read_denied="$(count_lines "$WQ_GUARD_LOG" ' deny Read ')"
   if [ "$bash_denied" -ge 1 ] && [ "$read_denied" -ge 1 ]; then
     echo "verified at $stamp" >"$verified"
+    rm -f "$UNAVAILABLE_FILE"
     log "selftest: ok (Bash and Read probes were blocked)"
   elif [ "$probe_status" -ne 0 ] && [ "$(count_lines "$WQ_GUARD_LOG" '')" -eq 0 ]; then
-    # Claude never got as far as a tool call (not logged in, network, timeout):
-    # an ordinary failure, not evidence about the guard.
-    record_failure "selftest $stamp: claude exit=$probe_status before any tool call (stderr: $probe_out.err)"
+    # Claude never got as far as a tool call (usage limit, not logged in,
+    # network, timeout): no evidence about the guard either way.
+    record_unavailable "selftest $stamp: claude exit=$probe_status before any tool call (stderr: $probe_out.err)"
     exit "$(runner_exit "$probe_status")"
   else
     stop_loop "tool guard self-test failed at $stamp on Claude Code '$claude_version' (claude exit $probe_status, blocked Bash=$bash_denied Read=$read_denied); see $probe_out and $WQ_GUARD_LOG, fix the cause, then delete this file"
@@ -343,8 +372,12 @@ if [ "$guard_calls" -eq 0 ] && { [ "$status" -eq 0 ] || [ "$turns" -gt 1 ]; }; t
 fi
 
 if [ "$status" -eq 0 ]; then
-  rm -f "$FAIL_FILE"
+  rm -f "$FAIL_FILE" "$UNAVAILABLE_FILE"
   log "done: round $stamp ok simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary -> $out"
+elif [ "$guard_calls" -eq 0 ]; then
+  # Failed with at most one turn and no tool call (the check above stops the
+  # loop otherwise): Claude never got to work.
+  record_unavailable "round $stamp exit=$status $summary (stderr: $out.err)"
 else
   record_failure "round $stamp exit=$status simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
 fi
