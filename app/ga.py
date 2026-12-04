@@ -11,8 +11,11 @@ random, later ones cross two parents slot by slot and mutate each slot with ``mu
 child is simulated one at a time (under ``app.sim_lock``) and scored by its Fitness, minus one per
 failed BRAIN check. The best ``parents`` distinct expressions of a generation breed the next one.
 A run ends after ``generations`` generations, or ``patience`` generations without a better mean
-score (``--forever`` then starts the next run), or when a whole generation breeds nothing unseen
-(``exhausted``: the loop ends there, because a new run of the same template would find nothing new).
+score (``--forever`` then starts the next run), or when a whole generation has nothing unseen left
+to try (``exhausted``: the loop ends there, because a new run of the same template would find nothing
+new). Breeding falls back to a random unseen genome when crossover and mutation keep producing seen
+ones, so with a search space of at most ``ENUMERATE_LIMIT`` genomes ``exhausted`` means every genome
+has a result.
 
 Everything a run does lives under ``research/ga/<run>/`` (``config.json``, ``generation-<g>.json``,
 ``results.jsonl``, ``state.json``) and is append-only, so a killed run resumes where it stopped.
@@ -20,7 +23,9 @@ Only results that pass the pass-alpha gate (``app.research.passes_alpha_gate``) 
 ``research/logs/passed_alphas.csv`` with ``source=ga`` (``mock`` under the mock client) and
 ``family=ga:<run>``. GA never touches family memory or the decisions log. A child whose expression
 already has a result in any GA run under the same effective simulation settings (the ``.env``
-settings with the template's ``settings`` on top) is not simulated again; one that only errored is.
+settings with the template's ``settings`` on top) is not simulated again; one that errored is sent
+again until it has failed ``MAX_ERRORS_PER_KEY`` times, then counts as seen without a score.
+Only one ``ga-run`` works on ``research/ga`` at a time (``research/ga/.lock``, POSIX only).
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import hashlib
+import itertools
 import json
 import logging
 import random
@@ -41,6 +47,7 @@ from app.config import Settings
 from app.models import AlphaCandidate, utc_now_iso
 from app.research import PASSED_FIELDS, SOURCE_GA, SOURCE_MOCK, _append_csv, passes_alpha_gate
 from app.research_paths import ensure_research_layout
+from app.sim_lock import lock_or_fail
 from app.simulator import SimulateRunner
 
 LOGGER = logging.getLogger(__name__)
@@ -49,15 +56,20 @@ PLACEHOLDER = re.compile(r"<[A-Za-z0-9_]+>")
 RUN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 STOP_NAME = "STOP"
 BREED_ATTEMPTS = 50
+# Above this many genomes the unseen-genome fallback does not enumerate the search space.
+ENUMERATE_LIMIT = 200_000
+# An expression (under the same settings) that failed this many times is not sent again.
+MAX_ERRORS_PER_KEY = 2
+RUN_LOCK_NAME = ".lock"
 THROTTLE_BASE_SECONDS = 60.0
 THROTTLE_MAX_SECONDS = 1800.0
 CHECK_PENALTY = 1.0
 # Only a throttled *submit* is retried: nothing was queued yet. A 429 while polling or fetching
 # comes after BRAIN accepted the simulation, so retrying the submit would simulate it twice.
 THROTTLED_SUBMIT = "Simulation submit failed: status=429"
-# After a poll timeout BRAIN may still be running that simulation; wait this long before the next
-# submit so two are not in flight at once.
-POLL_TIMEOUT_PAUSE_SECONDS = 600.0
+# A failure after BRAIN accepted the simulation (poll timeout, poll error) may leave it running;
+# wait this long before the next submit so two are not in flight at once.
+IN_FLIGHT_PAUSE_SECONDS = 600.0
 
 
 @dataclass(frozen=True)
@@ -172,6 +184,7 @@ class GaRunner:
         self.ga_dir = settings.research_dir / "ga"
         self.simulator = SimulateRunner(settings, client)
         self.source = SOURCE_MOCK if isinstance(client, MockBrainClient) else SOURCE_GA
+        self._error_counts: Dict[str, int] = {}
 
     # ---- public -------------------------------------------------------------------------------
 
@@ -189,6 +202,13 @@ class GaRunner:
         if not RUN_NAME.match(run_name):
             raise ValueError("run name must be 1-64 letters, digits, '_' or '-', starting with a letter or digit")
         self.ga_dir.mkdir(parents=True, exist_ok=True)
+        # Two ga-run processes would breed and simulate the same children of the same run.
+        with lock_or_fail(self.ga_dir / RUN_LOCK_NAME):
+            return self._run_locked(run_name, template_path, params, max_simulations, forever)
+
+    def _run_locked(
+        self, run_name: str, template_path: Optional[Path], params: GaParams, max_simulations: Optional[int], forever: bool
+    ) -> Dict[str, Any]:
         budget = {"left": max_simulations}
         summaries: List[Dict[str, Any]] = []
         name = self._latest_run_name(run_name) if forever else run_name
@@ -252,6 +272,9 @@ class GaRunner:
                         if budget["left"] is not None:
                             budget["left"] -= 1
                         if row.get("error_type"):
+                            self._error_counts[key] = self._error_counts.get(key, 0) + 1
+                            if self._error_counts[key] >= MAX_ERRORS_PER_KEY:
+                                seen.setdefault(key, None)
                             self._after_error(row)
                         else:
                             seen[key] = row.get("score")
@@ -329,6 +352,7 @@ class GaRunner:
         rng = random.Random(f"{params.seed}:{generation}")
         children: List[Dict[str, str]] = []
         planned: set = set()
+        unseen: Optional[List[Dict[str, str]]] = None
         for _ in range(params.population):
             child = self._breed(rng, template, params, parents)
             for _attempt in range(BREED_ATTEMPTS):
@@ -336,10 +360,30 @@ class GaRunner:
                 if key not in seen and key not in planned:
                     break
                 child = self._breed(rng, template, params, parents)
-            planned.add(key_of(template.expression(child)))
+            key = key_of(template.expression(child))
+            if key in seen or key in planned:
+                # Crossover and mutation keep landing on seen genomes: take an unseen one at random.
+                if unseen is None:
+                    unseen = self._unseen_genomes(template, key_of, seen)
+                    rng.shuffle(unseen)
+                while unseen:
+                    candidate = unseen.pop()
+                    candidate_key = key_of(template.expression(candidate))
+                    if candidate_key not in planned:
+                        child, key = candidate, candidate_key
+                        break
+            planned.add(key)
             children.append(child)
         _write_json_atomic(path, children)
         return children
+
+    @staticmethod
+    def _unseen_genomes(template: Template, key_of: Callable[[str], str], seen: Dict[str, Optional[float]]) -> List[Dict[str, str]]:
+        if template.search_space() > ENUMERATE_LIMIT:
+            return []
+        slots = list(template.gene_pool)
+        genomes = (dict(zip(slots, values)) for values in itertools.product(*(template.gene_pool[slot] for slot in slots)))
+        return [genome for genome in genomes if key_of(template.expression(genome)) not in seen]
 
     @staticmethod
     def _breed(rng: random.Random, template: Template, params: GaParams, parents: List[Dict[str, str]]) -> Dict[str, str]:
@@ -383,13 +427,20 @@ class GaRunner:
             "dedupe_key": key,
             "reused": False,
         }
+        in_flight = {"value": False}
+
+        def submitted(_handle: Any) -> None:
+            in_flight["value"] = True
+
         try:
-            handle, terminal = self._submit_with_backoff(candidate)
+            handle, terminal = self._submit_with_backoff(candidate, submitted)
+            in_flight["value"] = False
             alpha_id = str(terminal.get("alpha") or terminal.get("alpha_id") or handle.simulation_id)
             metrics = self.client.fetch_result(alpha_id).as_dict()
         except GaStopped:
             raise
         except Exception as exc:  # noqa: BLE001 - one bad child must not end the run
+            self._failed_in_flight = in_flight["value"]
             self._consecutive_errors += 1
             LOGGER.warning(
                 "ga-run simulation error %d/%d: %s: %s", self._consecutive_errors, self.max_consecutive_errors, exc.__class__.__name__, exc
@@ -397,18 +448,21 @@ class GaRunner:
             row.update({"score": None, "error_type": exc.__class__.__name__, "error": str(exc)[:1000]})
             return row
         self._consecutive_errors = 0
+        # Judge before dropping ``raw``: the failed-check count may come from raw["checks"].
+        score = score_of(metrics)
+        passed = passes_alpha_gate(metrics)
         if not _is_mock(metrics):
             metrics.pop("raw", None)  # the whole BRAIN alpha payload; the fields above are enough
-        row.update({"alpha_id": metrics.get("alpha_id"), "metrics": metrics, "score": score_of(metrics)})
-        if passes_alpha_gate(metrics):
+        row.update({"alpha_id": metrics.get("alpha_id"), "metrics": metrics, "score": score})
+        if passed:
             row["passed"] = True
         return row
 
-    def _submit_with_backoff(self, candidate: AlphaCandidate):
+    def _submit_with_backoff(self, candidate: AlphaCandidate, on_submitted: Callable[[Any], None]):
         delay = THROTTLE_BASE_SECONDS
         while True:
             try:
-                return self.simulator.submit_and_wait(candidate)
+                return self.simulator.submit_and_wait(candidate, on_submitted)
             except RuntimeError as exc:
                 if not str(exc).startswith(THROTTLED_SUBMIT):
                     raise
@@ -418,19 +472,20 @@ class GaRunner:
                 delay = min(delay * 2, THROTTLE_MAX_SECONDS)
 
     _consecutive_errors = 0
+    _failed_in_flight = False
 
     def _after_error(self, row: Dict[str, Any]) -> None:
         """Called once the error row is in results.jsonl: stop after too many in a row, and after a
-        poll timeout wait before submitting again."""
+        failure that may have left the simulation running on BRAIN wait before submitting again."""
         message = f"{row['error_type']}: {row['error']}"
         if self._consecutive_errors >= self.max_consecutive_errors:
             reason = f"{self._consecutive_errors} consecutive simulation errors (last: {message[:300]}); fix the cause, then delete this file"
             (self.ga_dir / STOP_NAME).write_text(reason + "\n", encoding="utf-8")
             raise RuntimeError(f"ga-run stopped: {reason}")
-        if row["error_type"] == "TimeoutError":
-            LOGGER.warning("BRAIN may still be running the timed-out simulation; waiting %.0fs", POLL_TIMEOUT_PAUSE_SECONDS)
+        if self._failed_in_flight:
+            LOGGER.warning("BRAIN may still be running the failed simulation; waiting %.0fs", IN_FLIGHT_PAUSE_SECONDS)
             self._check_stop()
-            self.sleep(POLL_TIMEOUT_PAUSE_SECONDS)
+            self.sleep(IN_FLIGHT_PAUSE_SECONDS)
 
     def _record_passed(self, row: Dict[str, Any]) -> None:
         metrics = row["metrics"]
@@ -509,14 +564,24 @@ class GaRunner:
         return name
 
     def _seen_scores(self) -> Dict[str, Optional[float]]:
+        """``dedupe_key`` -> score over every GA run; keys that failed ``MAX_ERRORS_PER_KEY`` times
+        and never succeeded map to ``None``. Also refreshes ``_error_counts``."""
         seen: Dict[str, Optional[float]] = {}
-        if not self.ga_dir.exists():
-            return seen
-        for results in sorted(self.ga_dir.glob("*/results.jsonl")):
-            for row in _read_jsonl(results):
-                if row.get("reused") or row.get("error_type") or not row.get("dedupe_key"):
-                    continue
-                seen[str(row["dedupe_key"])] = row.get("score")
+        errors: Dict[str, int] = {}
+        if self.ga_dir.exists():
+            for results in sorted(self.ga_dir.glob("*/results.jsonl")):
+                for row in _read_jsonl(results):
+                    key = row.get("dedupe_key")
+                    if row.get("reused") or not key:
+                        continue
+                    if row.get("error_type"):
+                        errors[str(key)] = errors.get(str(key), 0) + 1
+                    else:
+                        seen[str(key)] = row.get("score")
+        self._error_counts = errors
+        for key, count in errors.items():
+            if count >= MAX_ERRORS_PER_KEY:
+                seen.setdefault(key, None)
         return seen
 
     def _done_indexes(self, run_dir: Path, generation: int) -> set:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import json
 import shutil
 import time
@@ -141,11 +141,16 @@ class SimulateRunner:
             "metadata": candidate.metadata,
         }
 
-    def submit_and_wait(self, candidate: AlphaCandidate) -> Tuple[SimulationHandle, Dict[str, Any]]:
+    def submit_and_wait(
+        self, candidate: AlphaCandidate, on_submitted: Optional[Callable[[SimulationHandle], None]] = None
+    ) -> Tuple[SimulationHandle, Dict[str, Any]]:
         """Submit one simulation and poll it to a terminal status, holding the cross-process lock
-        (``app.sim_lock``) so ``simulate`` and ``ga-run`` never have two simulations in flight."""
+        (``app.sim_lock``) so ``simulate`` and ``ga-run`` never have two simulations in flight.
+        ``on_submitted`` is called once BRAIN has accepted the simulation, before polling."""
         with simulation_lock(self.settings.log_dir):
             handle = self.client.simulate(candidate)
+            if on_submitted is not None:
+                on_submitted(handle)
             return handle, self._wait_for_completion(handle.simulation_id)
 
     def _wait_for_completion(self, simulation_id: str) -> Dict[str, Any]:

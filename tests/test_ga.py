@@ -11,7 +11,7 @@ import pytest
 from app.api import MockBrainClient, RateLimiter, RequestsBrainClient
 from app.brief import build_research_brief
 from app.cli import main
-from app.ga import POLL_TIMEOUT_PAUSE_SECONDS, THROTTLED_SUBMIT, GaParams, GaRunner, load_template, score_of
+from app.ga import IN_FLIGHT_PAUSE_SECONDS, MAX_ERRORS_PER_KEY, THROTTLED_SUBMIT, GaParams, GaRunner, load_template, score_of
 from app.models import AlphaCandidate
 from app.research import _decision_from_result, passes_alpha_gate
 from app.sim_lock import LOCK_NAME, fcntl
@@ -195,7 +195,7 @@ def test_a_throttled_submit_waits_and_retries(settings, tmp_path):
     assert len(rows) == 1 and "error_type" not in rows[0]
 
 
-def test_a_throttled_poll_is_an_error_and_does_not_resubmit(settings, tmp_path):
+def test_a_throttled_poll_is_an_error_waits_and_does_not_resubmit(settings, tmp_path):
     class PollThrottled(CountingClient):
         def poll(self, simulation_id):
             raise RuntimeError("Simulation poll failed: status=429 body=slow down")
@@ -205,7 +205,7 @@ def test_a_throttled_poll_is_an_error_and_does_not_resubmit(settings, tmp_path):
 
     GaRunner(settings, client, sleep=sleeps.append).run("p", _template(tmp_path), SMALL, max_simulations=1)
 
-    assert sleeps == [] and len(client.submitted) == 1
+    assert sleeps == [IN_FLIGHT_PAUSE_SECONDS] and len(client.submitted) == 1
     rows = _rows(settings.research_dir / "ga" / "p")
     assert len(rows) == 1 and rows[0]["error_type"] == "RuntimeError"
 
@@ -261,7 +261,47 @@ def test_a_poll_timeout_waits_before_the_next_submit(settings, tmp_path):
 
     GaRunner(settings, PollTimesOut(), sleep=sleeps.append).run("w", _template(tmp_path), SMALL, max_simulations=2)
 
-    assert sleeps == [POLL_TIMEOUT_PAUSE_SECONDS, POLL_TIMEOUT_PAUSE_SECONDS]
+    assert sleeps == [IN_FLIGHT_PAUSE_SECONDS, IN_FLIGHT_PAUSE_SECONDS]
+
+
+def test_a_rejected_submit_does_not_wait(settings, tmp_path):
+    sleeps = []
+    client = CountingClient(fail_with=[RuntimeError("Simulation submit failed: status=400 body=bad")])
+
+    GaRunner(settings, client, sleep=sleeps.append).run("r", _template(tmp_path), SMALL, max_simulations=2)
+
+    assert sleeps == []
+
+
+def test_expressions_brain_rejects_are_given_up_and_the_loop_still_ends(settings, tmp_path):
+    class RejectsBadField(CountingClient):
+        def simulate(self, candidate):
+            self.submitted.append(candidate.expression)
+            if "badfield" in candidate.expression:
+                raise RuntimeError("Simulation submit failed: status=400 body=unknown field")
+            return MockBrainClient.simulate(self, candidate)
+
+    template = {**TEMPLATE, "gene_pool": {"<sign>": ["1", "-1"], "<field>": ["close", "volume", "badfield"], "<days>": ["5", "20"]}}
+    client = RejectsBadField()
+
+    report = GaRunner(settings, client, max_consecutive_errors=100).run(
+        "t", _template(tmp_path, template), GaParams(population=6, parents=3, generations=5, mutation_rate=0.1, patience=3, seed=1), forever=True
+    )
+
+    assert report["runs"][-1]["status"] == "exhausted"
+    bad = [expression for expression in client.submitted if "badfield" in expression]
+    assert len(set(bad)) == 4 and all(bad.count(expression) == MAX_ERRORS_PER_KEY for expression in set(bad))
+    assert len(set(client.submitted)) == 12
+
+
+def test_exhausted_means_every_genome_was_tried_even_without_mutation(settings, tmp_path):
+    client = CountingClient()
+    params = GaParams(population=6, parents=3, generations=50, mutation_rate=0.0, patience=50, seed=3)
+
+    report = GaRunner(settings, client).run("m", _template(tmp_path), params, forever=True)
+
+    assert report["runs"][-1]["status"] == "exhausted"
+    assert len(client.submitted) == len(set(client.submitted)) == 32
 
 
 def test_the_requests_client_429_message_is_what_the_backoff_looks_for(settings):
@@ -349,6 +389,49 @@ def test_simulations_run_under_the_shared_lock(settings, tmp_path):
     GaRunner(settings, CountingClient()).run("l", _template(tmp_path), SMALL, max_simulations=1)
 
     assert (settings.log_dir / LOCK_NAME).exists()
+
+
+@pytest.mark.skipif(fcntl is None, reason="the run lock is POSIX only")
+def test_a_second_ga_run_on_the_same_directory_is_refused(settings, tmp_path):
+    from app.sim_lock import lock_or_fail
+
+    (settings.research_dir / "ga").mkdir(parents=True)
+    with lock_or_fail(settings.research_dir / "ga" / ".lock"):
+        with pytest.raises(RuntimeError, match="another process holds"):
+            GaRunner(settings, CountingClient()).run("r", _template(tmp_path), SMALL)
+
+
+@pytest.mark.skipif(fcntl is None, reason="the simulation lock is POSIX only")
+def test_a_simulation_waits_for_another_process_holding_the_lock(settings, tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    ready = tmp_path / "ready"
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time, pathlib\n"
+            "from app.sim_lock import simulation_lock\n"
+            "with simulation_lock(pathlib.Path(sys.argv[1])):\n"
+            "    pathlib.Path(sys.argv[2]).write_text('x')\n"
+            "    time.sleep(1.5)\n",
+            str(settings.log_dir),
+            str(ready),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    try:
+        deadline = time.time() + 20
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert ready.exists()
+        started = time.time()
+        GaRunner(settings, CountingClient()).run("w", _template(tmp_path), SMALL, max_simulations=1)
+        assert time.time() - started >= 1.0
+    finally:
+        holder.wait(timeout=20)
 
 
 def test_cli_refuses_the_mock_client_without_allow_mock(settings, monkeypatch, tmp_path):
