@@ -89,6 +89,9 @@ if mode in ("error-json", "no-hook-exit1"):
     result.update({"subtype": "error_max_turns", "is_error": True})
 if mode in ("limit", "limit0"):
     result.update({"result": "usage limit reached", "is_error": True, "num_turns": 1})
+# mode "no-tool-one-turn": succeeds after one turn without any tool call
+if mode == "no-tool-one-turn":
+    result.update({"result": "done", "num_turns": 1})
 print(json.dumps(result))
 sys.exit({"exit1": 1, "no-hook-exit1": 1, "exit3": 3, "limit": 1}.get(mode, 0))
 '''
@@ -413,7 +416,7 @@ def test_a_usage_limit_error_result_is_retried_without_counting(sandbox: Sandbox
     assert list(sandbox.state.glob("guard-verified-*"))
 
 
-@pytest.mark.parametrize("mode", ["limit", "crash"])
+@pytest.mark.parametrize("mode", ["limit", "limit0", "crash"])
 def test_a_usage_limit_during_the_self_test_is_retried(sandbox: Sandbox, mode: str) -> None:
     result = sandbox.run(FAKE_CLAUDE_SELFTEST=mode)
 
@@ -421,6 +424,46 @@ def test_a_usage_limit_during_the_self_test_is_retried(sandbox: Sandbox, mode: s
     assert "unavailable: selftest" in result.stderr
     assert sandbox.stop_text() is None
     assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_self_test_succeeding_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
+    result = sandbox.run(FAKE_CLAUDE_SELFTEST="no-tool-one-turn")
+
+    assert result.returncode == 4
+    assert "self-test failed" in (sandbox.stop_text() or "")
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_round_succeeding_after_one_turn_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    result = sandbox.run(FAKE_CLAUDE_ROUND="no-tool-one-turn")
+
+    assert result.returncode == 4
+    assert "without a single tool-guard call" in (sandbox.stop_text() or "")
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_self_test_timeout_is_an_ordinary_failure(sandbox: Sandbox) -> None:
+    result = sandbox.run(WQ_RUNNER_TIMEOUT="1s", FAKE_CLAUDE_SLEEP="20")
+
+    assert result.returncode == 124
+    assert sandbox.failures() == "1"
+    assert sandbox.unavailable_since() is None
+    assert sandbox.stop_text() is None
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_a_paused_loop_restarts_the_unavailable_clock(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    (sandbox.state / "claude_unavailable_since").write_text(f"{int(time.time()) - 200 * 3600}\n", encoding="utf-8")
+    (sandbox.state / "STOP").write_text("paused by the user\n", encoding="utf-8")
+
+    assert sandbox.run().returncode == 0  # skipped
+    assert sandbox.unavailable_since() is None
+
+    (sandbox.state / "STOP").unlink()
+    assert sandbox.run(FAKE_CLAUDE_ROUND="crash").returncode == 1
+    assert sandbox.stop_text() is None
 
 
 def test_self_test_failing_after_turns_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
@@ -516,14 +559,15 @@ def test_non_integer_limits_are_rejected_before_anything_runs(sandbox: Sandbox, 
     assert sandbox.calls() == []
 
 
-def test_round_timeout_before_any_tool_call_is_retried_without_counting(sandbox: Sandbox) -> None:
+def test_round_timeout_is_an_ordinary_failure(sandbox: Sandbox) -> None:
     assert sandbox.run().returncode == 0  # self-test done, marker written
 
     result = sandbox.run(WQ_RUNNER_TIMEOUT="1s", FAKE_CLAUDE_SLEEP="20")
 
     assert result.returncode == 124
-    assert sandbox.failures() is None
-    assert sandbox.unavailable_since() is not None
+    assert sandbox.failures() == "1"
+    assert sandbox.unavailable_since() is None
+    assert sandbox.stop_text() is None
 
 
 def test_old_round_files_are_pruned(sandbox: Sandbox) -> None:

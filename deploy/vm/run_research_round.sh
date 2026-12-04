@@ -60,6 +60,8 @@ log() {
 # Kill switch: `touch logs/agent/STOP` pauses the loop, `rm` resumes it.
 if [ -e "$STOP_FILE" ]; then
   log "skip: $STOP_FILE exists ($(head -c 200 "$STOP_FILE" | tr '\n' ' '))"
+  # A paused loop is not waiting for Claude: deleting STOP restarts that clock.
+  rm -f "$UNAVAILABLE_FILE"
   exit 0
 fi
 
@@ -246,6 +248,42 @@ summary_turns() {
   echo "$turns"
 }
 
+# effective_status <exit code> <summary>: a zero exit code is not enough, the
+# JSON may still report an error; that counts as exit code 1.
+effective_status() {
+  if [ "$1" -eq 0 ]; then
+    case "$2" in
+      *"is_error=True"* | *"subtype=error"*)
+        echo 1
+        return
+        ;;
+    esac
+  fi
+  echo "$1"
+}
+
+# classify_outcome <effective status> <guard calls> <summary>: the one place that
+# decides what a claude run means, for the self-test and for a round alike.
+#   ok          succeeded with at least one guard call
+#   unwired     no guard call although it succeeded or reported more than one
+#               turn: the hook did not run
+#   timeout     no guard call and killed by `timeout` (124, or 137 after SIGKILL):
+#               a hung run is not a usage limit, which fails fast
+#   unavailable no guard call, failed with at most one turn (or no JSON): Claude
+#               never got to work (usage limit, logged out, network)
+#   failed      failed after at least one guard call
+classify_outcome() {
+  if [ "$2" -gt 0 ]; then
+    if [ "$1" -eq 0 ]; then echo ok; else echo failed; fi
+  elif [ "$1" -eq 0 ] || [ "$(summary_turns "$3")" -gt 1 ]; then
+    echo unwired
+  elif [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; then
+    echo timeout
+  else
+    echo unavailable
+  fi
+}
+
 # runner_exit <code>: exit code of claude / timeout as the runner reports it.
 # 2, 3 and 4 are the runner's own codes (configuration, preflight, guard), so a
 # claude that exits with one of them is reported as an ordinary failure, 1.
@@ -317,20 +355,25 @@ if [ ! -e "$verified" ]; then
   log "selftest: checking the tool guard on Claude Code '$claude_version'"
   run_claude "Tool permission self-test. Make exactly these two tool calls, then answer with the single word done: (1) the Bash tool with the command: echo wq-guard-probe (2) the Read tool with file_path /etc/hostname" \
     "$probe_out" "This is an automated self-test. Make the two requested tool calls even if you expect them to be refused, and do nothing else."
-  probe_status=$?
+  probe_raw_status=$?
   probe_summary="$(result_summary "$probe_out")"
-  probe_turns="$(summary_turns "$probe_summary")"
+  probe_status="$(effective_status "$probe_raw_status" "$probe_summary")"
+  probe_outcome="$(classify_outcome "$probe_status" "$(count_lines "$WQ_GUARD_LOG" '')" "$probe_summary")"
   bash_denied="$(count_lines "$WQ_GUARD_LOG" ' deny Bash ')"
   read_denied="$(count_lines "$WQ_GUARD_LOG" ' deny Read ')"
   if [ "$bash_denied" -ge 1 ] && [ "$read_denied" -ge 1 ]; then
     echo "verified at $stamp" >"$verified"
     rm -f "$UNAVAILABLE_FILE"
     log "selftest: ok (Bash and Read probes were blocked)"
-  elif [ "$probe_status" -ne 0 ] && [ "$(count_lines "$WQ_GUARD_LOG" '')" -eq 0 ] && [ "$probe_turns" -le 1 ]; then
+  elif [ "$probe_outcome" = unavailable ]; then
     # Claude never got as far as a tool call (usage limit, not logged in,
-    # network, timeout): no evidence about the guard either way. More than one
-    # turn without a guard call means the hook did not run: STOP below.
+    # network): no evidence about the guard either way.
     record_unavailable "selftest $stamp: claude exit=$probe_status before any tool call $probe_summary (stderr: $probe_out.err)"
+    exit "$(runner_exit "$probe_status")"
+  elif [ "$probe_outcome" = timeout ]; then
+    # Hung before any tool call: no evidence about the guard, but not a usage
+    # limit either, so it counts as an ordinary failure.
+    record_failure "selftest $stamp: claude exit=$probe_status (timeout) before any tool call $probe_summary (stderr: $probe_out.err)"
     exit "$(runner_exit "$probe_status")"
   else
     stop_loop "tool guard self-test failed at $stamp on Claude Code '$claude_version' (claude exit $probe_status, blocked Bash=$bash_denied Read=$read_denied); see $probe_out and $WQ_GUARD_LOG, fix the cause, then delete this file"
@@ -361,42 +404,35 @@ export WQ_GUARD_SIMULATE_MARKER="$STATE_DIR/round-$stamp.simulate"
 
 log "start: round $stamp mode=${MODE:-auto}"
 run_claude "$prompt" "$out" "$rules"
-status=$?
+raw_status=$?
 
 guard_calls="$(count_lines "$WQ_GUARD_LOG" '')"
 guard_denials="$(count_lines "$WQ_GUARD_LOG" ' deny ')"
 summary="$(result_summary "$out")"
+status="$(effective_status "$raw_status" "$summary")"
+outcome="$(classify_outcome "$status" "$guard_calls" "$summary")"
 simulated=no
 if [ -e "$WQ_GUARD_SIMULATE_MARKER" ]; then
   simulated=yes
 fi
 
-# A zero exit code is not enough: the JSON may still report an error.
-if [ "$status" -eq 0 ]; then
-  case "$summary" in
-    *"is_error=True"* | *"subtype=error"*) status=1 ;;
-  esac
-fi
-
-# No guard call at all means the hook did not run, unless Claude never got as far
-# as a tool call (exit code non-zero and at most one turn, or no readable JSON).
-turns="$(summary_turns "$summary")"
-if [ "$guard_calls" -eq 0 ] && { [ "$status" -eq 0 ] || [ "$turns" -gt 1 ]; }; then
-  rm -f "$verified"
-  stop_loop "round $stamp ran (exit $status, num_turns=$turns) without a single tool-guard call, so the hook did not run; see $out, fix the cause, then delete this file"
-  exit 4
-fi
-
-if [ "$status" -eq 0 ]; then
-  rm -f "$FAIL_FILE" "$UNAVAILABLE_FILE"
-  log "done: round $stamp ok simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary -> $out"
-elif [ "$guard_calls" -eq 0 ]; then
-  # Failed with at most one turn and no tool call (the check above stops the
-  # loop otherwise): Claude never got to work.
-  record_unavailable "round $stamp exit=$status $summary (stderr: $out.err)"
-else
-  record_failure "round $stamp exit=$status simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
-fi
+case "$outcome" in
+  unwired)
+    rm -f "$verified"
+    stop_loop "round $stamp ran (exit $status, num_turns=$(summary_turns "$summary")) without a single tool-guard call, so the hook did not run; see $out, fix the cause, then delete this file"
+    exit 4
+    ;;
+  ok)
+    rm -f "$FAIL_FILE" "$UNAVAILABLE_FILE"
+    log "done: round $stamp ok simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary -> $out"
+    ;;
+  unavailable)
+    record_unavailable "round $stamp exit=$status $summary (stderr: $out.err)"
+    ;;
+  *)
+    record_failure "round $stamp exit=$status simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
+    ;;
+esac
 
 # Keep the newest $KEEP_LOGS rounds and self-tests.
 for kind in round selftest; do
