@@ -23,8 +23,13 @@ Only results that pass the pass-alpha gate (``app.research.passes_alpha_gate``) 
 ``research/logs/passed_alphas.csv`` with ``source=ga`` (``mock`` under the mock client) and
 ``family=ga:<run>``. GA never touches family memory or the decisions log. A child whose expression
 already has a result in any GA run under the same effective simulation settings (the ``.env``
-settings with the template's ``settings`` on top) is not simulated again; one that errored is sent
-again until it has failed ``MAX_ERRORS_PER_KEY`` times, then counts as seen without a score.
+settings with the template's ``settings`` on top) is not simulated again. Errors come in two kinds:
+BRAIN rejecting the simulation itself (``SimulationRejected``: a 400/422 submit, or ERROR / FAIL when
+polled) counts against that child, which is given up after ``MAX_ERRORS_PER_KEY`` rejections and then
+counts as seen without a score; anything else (login, network, 5xx, poll timeout) counts towards
+``max_consecutive_errors``, which writes ``research/ga/STOP``. Rejections also count towards that
+limit until one simulation under the current settings has succeeded, so settings BRAIN refuses
+outright still stop the run.
 Only one ``ga-run`` works on ``research/ga`` at a time (``research/ga/.lock``, POSIX only).
 """
 
@@ -41,11 +46,11 @@ import random
 import re
 import time
 
-from app.api import BrainClient, MockBrainClient
+from app.api import BrainClient, MockBrainClient, SimulationRejected
 from app.api.clients import _candidate_settings_override
 from app.config import Settings
 from app.models import AlphaCandidate, utc_now_iso
-from app.research import PASSED_FIELDS, SOURCE_GA, SOURCE_MOCK, _append_csv, passes_alpha_gate
+from app.research import PASSED_FIELDS, SOURCE_GA, SOURCE_MOCK, _append_csv, _checks_failed, passes_alpha_gate
 from app.research_paths import ensure_research_layout
 from app.sim_lock import lock_or_fail
 from app.simulator import SimulateRunner
@@ -58,7 +63,7 @@ STOP_NAME = "STOP"
 BREED_ATTEMPTS = 50
 # Above this many genomes the unseen-genome fallback does not enumerate the search space.
 ENUMERATE_LIMIT = 200_000
-# An expression (under the same settings) that failed this many times is not sent again.
+# An expression (under the same settings) that BRAIN rejected this many times is not sent again.
 MAX_ERRORS_PER_KEY = 2
 RUN_LOCK_NAME = ".lock"
 THROTTLE_BASE_SECONDS = 60.0
@@ -152,6 +157,10 @@ def expression_key(expression: str) -> str:
     return hashlib.md5(expression.encode("utf-8")).hexdigest()[:12]
 
 
+def settings_key(simulation_settings: Dict[str, Any]) -> str:
+    return hashlib.md5(json.dumps(simulation_settings, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def dedupe_key(expression: str, simulation_settings: Dict[str, Any]) -> str:
     """What makes two GA children the same simulation: the expression and the effective settings."""
     canonical = json.dumps({"expression": expression, "settings": simulation_settings}, sort_keys=True, ensure_ascii=False)
@@ -163,9 +172,8 @@ def score_of(metrics: Dict[str, Any]) -> Optional[float]:
     fitness = metrics.get("fitness")
     if not isinstance(fitness, (int, float)) or isinstance(fitness, bool) or fitness != fitness:
         return None
-    checks = metrics.get("checks_failed")
-    penalty = CHECK_PENALTY * float(checks) if isinstance(checks, (int, float)) and not isinstance(checks, bool) else 0.0
-    return float(fitness) - penalty
+    # Same failed-check count as the pass-alpha gate (explicit count, else raw["checks"]).
+    return float(fitness) - CHECK_PENALTY * _checks_failed(metrics)
 
 
 class GaRunner:
@@ -242,6 +250,7 @@ class GaRunner:
         if state.get("status") in {"finished", "early_stopped", "exhausted"}:
             return {"run": name, "status": state["status"], "generation": state.get("generation", 0), "simulations": 0}
         effective = self._effective_settings(template)
+        self._settings_key = settings_key(effective)
 
         def key_of(expression: str) -> str:
             return dedupe_key(expression, effective)
@@ -272,9 +281,10 @@ class GaRunner:
                         if budget["left"] is not None:
                             budget["left"] -= 1
                         if row.get("error_type"):
-                            self._error_counts[key] = self._error_counts.get(key, 0) + 1
-                            if self._error_counts[key] >= MAX_ERRORS_PER_KEY:
-                                seen.setdefault(key, None)
+                            if row.get("rejected"):
+                                self._error_counts[key] = self._error_counts.get(key, 0) + 1
+                                if self._error_counts[key] >= MAX_ERRORS_PER_KEY:
+                                    seen.setdefault(key, None)
                             self._after_error(row)
                         else:
                             seen[key] = row.get("score")
@@ -425,6 +435,7 @@ class GaRunner:
             "expression": expression,
             "result_id": expression_key(expression),
             "dedupe_key": key,
+            "settings_key": self._settings_key,
             "reused": False,
         }
         in_flight = {"value": False}
@@ -441,13 +452,12 @@ class GaRunner:
             raise
         except Exception as exc:  # noqa: BLE001 - one bad child must not end the run
             self._failed_in_flight = in_flight["value"]
-            self._consecutive_errors += 1
-            LOGGER.warning(
-                "ga-run simulation error %d/%d: %s: %s", self._consecutive_errors, self.max_consecutive_errors, exc.__class__.__name__, exc
-            )
             row.update({"score": None, "error_type": exc.__class__.__name__, "error": str(exc)[:1000]})
+            if isinstance(exc, SimulationRejected):
+                row["rejected"] = True
             return row
         self._consecutive_errors = 0
+        self._settings_ok = True
         # Judge before dropping ``raw``: the failed-check count may come from raw["checks"].
         score = score_of(metrics)
         passed = passes_alpha_gate(metrics)
@@ -473,16 +483,29 @@ class GaRunner:
 
     _consecutive_errors = 0
     _failed_in_flight = False
+    _settings_ok = False
+    _settings_key = ""
 
     def _after_error(self, row: Dict[str, Any]) -> None:
-        """Called once the error row is in results.jsonl: stop after too many in a row, and after a
-        failure that may have left the simulation running on BRAIN wait before submitting again."""
+        """Called once the error row is in results.jsonl: stop after too many errors in a row, and after
+        a failure that may have left the simulation running on BRAIN wait before submitting again.
+        A rejection is the child's own fault and does not count once these settings have worked."""
         message = f"{row['error_type']}: {row['error']}"
+        rejected = bool(row.get("rejected"))
+        if not rejected or not self._settings_ok:
+            self._consecutive_errors += 1
+        LOGGER.warning(
+            "ga-run simulation %s (%d/%d consecutive errors): %s",
+            "rejected" if rejected else "error",
+            self._consecutive_errors,
+            self.max_consecutive_errors,
+            message[:500],
+        )
         if self._consecutive_errors >= self.max_consecutive_errors:
             reason = f"{self._consecutive_errors} consecutive simulation errors (last: {message[:300]}); fix the cause, then delete this file"
             (self.ga_dir / STOP_NAME).write_text(reason + "\n", encoding="utf-8")
             raise RuntimeError(f"ga-run stopped: {reason}")
-        if self._failed_in_flight:
+        if not rejected and self._failed_in_flight:
             LOGGER.warning("BRAIN may still be running the failed simulation; waiting %.0fs", IN_FLIGHT_PAUSE_SECONDS)
             self._check_stop()
             self.sleep(IN_FLIGHT_PAUSE_SECONDS)
@@ -564,10 +587,12 @@ class GaRunner:
         return name
 
     def _seen_scores(self) -> Dict[str, Optional[float]]:
-        """``dedupe_key`` -> score over every GA run; keys that failed ``MAX_ERRORS_PER_KEY`` times
-        and never succeeded map to ``None``. Also refreshes ``_error_counts``."""
+        """``dedupe_key`` -> score over every GA run; keys BRAIN rejected ``MAX_ERRORS_PER_KEY`` times
+        and never simulated map to ``None``. Also refreshes ``_error_counts`` (rejections per key) and
+        ``_settings_ok`` (a simulation under the current settings has succeeded)."""
         seen: Dict[str, Optional[float]] = {}
         errors: Dict[str, int] = {}
+        self._settings_ok = False
         if self.ga_dir.exists():
             for results in sorted(self.ga_dir.glob("*/results.jsonl")):
                 for row in _read_jsonl(results):
@@ -575,9 +600,12 @@ class GaRunner:
                     if row.get("reused") or not key:
                         continue
                     if row.get("error_type"):
-                        errors[str(key)] = errors.get(str(key), 0) + 1
+                        if row.get("rejected"):
+                            errors[str(key)] = errors.get(str(key), 0) + 1
                     else:
                         seen[str(key)] = row.get("score")
+                        if row.get("settings_key") == self._settings_key:
+                            self._settings_ok = True
         self._error_counts = errors
         for key, count in errors.items():
             if count >= MAX_ERRORS_PER_KEY:

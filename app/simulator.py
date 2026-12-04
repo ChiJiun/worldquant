@@ -7,7 +7,7 @@ import json
 import shutil
 import time
 
-from app.api import BrainClient, MockBrainClient
+from app.api import BrainClient, MockBrainClient, SimulationRejected
 from app.config import Settings
 from app.models import AlphaCandidate, SimulationHandle, SimulationMetrics, utc_now_iso
 from app.research import SOURCE_LIVE, SOURCE_MOCK, record_research_artifacts
@@ -15,7 +15,9 @@ from app.sim_lock import simulation_lock
 
 
 TERMINAL_SUCCESS = {"complete", "completed", "done"}
-TERMINAL_FAILURE = {"failed", "error", "cancelled"}
+# BRAIN ended the simulation because of the alpha itself (the zip's and community clients' "ERROR" / "FAIL").
+TERMINAL_REJECTED = {"failed", "fail", "error"}
+TERMINAL_FAILURE = TERMINAL_REJECTED | {"cancelled"}
 
 
 def read_candidates(path: Path) -> List[AlphaCandidate]:
@@ -162,7 +164,8 @@ class SimulateRunner:
             if status in TERMINAL_SUCCESS:
                 return payload
             if status in TERMINAL_FAILURE:
-                raise RuntimeError(f"Simulation failed with status={status} payload={payload}")
+                error = SimulationRejected if status in TERMINAL_REJECTED else RuntimeError
+                raise error(f"Simulation failed with status={status} payload={payload}")
             time.sleep(self.settings.poll_interval_seconds)
         raise TimeoutError(f"Simulation {simulation_id} timed out after {self.settings.max_poll_attempts} polls. last_payload={last_payload}")
 

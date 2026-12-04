@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.api import MockBrainClient, RateLimiter, RequestsBrainClient
+from app.api import MockBrainClient, RateLimiter, RequestsBrainClient, SimulationRejected
 from app.brief import build_research_brief
 from app.cli import main
 from app.ga import IN_FLIGHT_PAUSE_SECONDS, MAX_ERRORS_PER_KEY, THROTTLED_SUBMIT, GaParams, GaRunner, load_template, score_of
@@ -266,32 +266,76 @@ def test_a_poll_timeout_waits_before_the_next_submit(settings, tmp_path):
 
 def test_a_rejected_submit_does_not_wait(settings, tmp_path):
     sleeps = []
-    client = CountingClient(fail_with=[RuntimeError("Simulation submit failed: status=400 body=bad")])
+    client = CountingClient(fail_with=[SimulationRejected("Simulation submit failed: status=400 body=bad")])
 
     GaRunner(settings, client, sleep=sleeps.append).run("r", _template(tmp_path), SMALL, max_simulations=2)
 
     assert sleeps == []
 
 
-def test_expressions_brain_rejects_are_given_up_and_the_loop_still_ends(settings, tmp_path):
-    class RejectsBadField(CountingClient):
-        def simulate(self, candidate):
+class RejectsBadField(CountingClient):
+    """BRAIN refuses every expression with ``badfield``: at submit (400) or, with ``at_poll``, as a
+    finished simulation with status ERROR."""
+
+    def __init__(self, at_poll=False, **kwargs):
+        super().__init__(**kwargs)
+        self.at_poll = at_poll
+        self.bad_ids = set()
+
+    def simulate(self, candidate):
+        if "badfield" in candidate.expression and not self.at_poll:
             self.submitted.append(candidate.expression)
-            if "badfield" in candidate.expression:
-                raise RuntimeError("Simulation submit failed: status=400 body=unknown field")
-            return MockBrainClient.simulate(self, candidate)
+            raise SimulationRejected("Simulation submit failed: status=400 body=unknown field")
+        handle = super().simulate(candidate)
+        if "badfield" in candidate.expression:
+            self.bad_ids.add(handle.simulation_id)
+        return handle
 
-    template = {**TEMPLATE, "gene_pool": {"<sign>": ["1", "-1"], "<field>": ["close", "volume", "badfield"], "<days>": ["5", "20"]}}
-    client = RejectsBadField()
+    def poll(self, simulation_id):
+        if simulation_id in self.bad_ids:
+            return {"status": "ERROR", "message": "unknown field"}
+        return super().poll(simulation_id)
 
-    report = GaRunner(settings, client, max_consecutive_errors=100).run(
-        "t", _template(tmp_path, template), GaParams(population=6, parents=3, generations=5, mutation_rate=0.1, patience=3, seed=1), forever=True
-    )
+
+# A whole gene value BRAIN refuses: a quarter of the search space, 16 rejections in all.
+BAD_FIELD_TEMPLATE = {**TEMPLATE, "gene_pool": {**TEMPLATE["gene_pool"], "<field>": ["close", "volume", "returns", "badfield"]}}
+
+
+@pytest.mark.parametrize("at_poll", [False, True])
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_gene_value_brain_rejects_is_given_up_and_the_loop_still_ends(settings, tmp_path, at_poll, seed):
+    client = RejectsBadField(at_poll=at_poll)
+    sleeps = []
+    params = GaParams(population=6, parents=3, generations=5, mutation_rate=0.1, patience=3, seed=seed)
+
+    report = GaRunner(settings, client, sleep=sleeps.append).run("t", _template(tmp_path, BAD_FIELD_TEMPLATE), params, forever=True)
 
     assert report["runs"][-1]["status"] == "exhausted"
+    assert not (settings.research_dir / "ga" / "STOP").exists()
+    assert sleeps == []
     bad = [expression for expression in client.submitted if "badfield" in expression]
-    assert len(set(bad)) == 4 and all(bad.count(expression) == MAX_ERRORS_PER_KEY for expression in set(bad))
-    assert len(set(client.submitted)) == 12
+    assert len(set(bad)) == 8 and all(bad.count(expression) == MAX_ERRORS_PER_KEY for expression in set(bad))
+    assert len(set(client.submitted)) == 32
+
+
+def test_settings_brain_rejects_outright_still_stop_the_run(settings, tmp_path):
+    client = CountingClient(fail_with=[SimulationRejected("Simulation submit failed: status=400 body=bad region")] * 20)
+
+    with pytest.raises(RuntimeError, match="ga-run stopped"):
+        GaRunner(settings, client).run("x", _template(tmp_path), SMALL)
+
+    assert len(_rows(settings.research_dir / "ga" / "x")) == 10
+
+
+def test_errors_that_are_not_rejections_never_give_an_expression_up(settings, tmp_path):
+    client = CountingClient(fail_with=[RuntimeError("Login failed across auth modes")] * 6)
+
+    GaRunner(settings, client).run("n", _template(tmp_path), GaParams(population=6, parents=3, generations=20, mutation_rate=0.1, patience=20, seed=4), forever=True)
+
+    rows = [row for path in (settings.research_dir / "ga").glob("*/results.jsonl") for row in _rows(path.parent)]
+    simulated = {row["dedupe_key"] for row in rows if not row["reused"] and not row.get("error_type")}
+    assert len(simulated) == 32
+    assert all(not row.get("rejected") for row in rows)
 
 
 def test_exhausted_means_every_genome_was_tried_even_without_mutation(settings, tmp_path):
@@ -313,6 +357,35 @@ def test_the_requests_client_429_message_is_what_the_backoff_looks_for(settings)
         client.simulate(AlphaCandidate(candidate_id="c", family="f", expression="rank(close)"))
 
     assert str(raised.value).startswith(THROTTLED_SUBMIT)
+    assert not isinstance(raised.value, SimulationRejected)
+
+
+@pytest.mark.parametrize("status, rejected", [(400, True), (422, True), (403, False), (500, False), (503, False)])
+def test_the_requests_client_marks_only_invalid_requests_as_rejected(settings, status, rejected):
+    client = RequestsBrainClient(settings, RateLimiter(0.0))
+    client.logged_in = True
+    client.login = Mock()
+    client.session.post = Mock(return_value=Mock(status_code=status, text="nope", content=b""))
+
+    with pytest.raises(RuntimeError) as raised:
+        client.simulate(AlphaCandidate(candidate_id="c", family="f", expression="rank(close)"))
+
+    assert isinstance(raised.value, SimulationRejected) is rejected
+    assert str(raised.value).startswith("Simulation submit failed")
+
+
+@pytest.mark.parametrize("status, rejected", [("ERROR", True), ("FAIL", True), ("FAILED", True), ("CANCELLED", False)])
+def test_a_failed_poll_status_is_a_rejection_only_when_brain_failed_the_alpha(settings, status, rejected):
+    from app.simulator import SimulateRunner
+
+    class Ends(MockBrainClient):
+        def poll(self, simulation_id):
+            return {"status": status}
+
+    with pytest.raises(RuntimeError) as raised:
+        SimulateRunner(settings, Ends()).submit_and_wait(AlphaCandidate(candidate_id="c", family="f", expression="rank(close)"))
+
+    assert isinstance(raised.value, SimulationRejected) is rejected
 
 
 def test_early_stop_needs_patience_generations_without_a_better_mean():

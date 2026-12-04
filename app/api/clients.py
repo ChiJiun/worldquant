@@ -35,6 +35,17 @@ class ThrottledError(RuntimeError):
     """BRAIN kept answering 429 after the bounded throttle retries."""
 
 
+class SimulationRejected(RuntimeError):
+    """BRAIN refused this simulation itself: a submit answered with one of ``REJECTED_SUBMIT_STATUSES``,
+    or a poll that ended in a failed status (ERROR / FAIL). The cause is the expression or its
+    settings, not the connection or the account, so retrying the same simulation does not help."""
+
+
+# Submit statuses that mean "this request is invalid" (bad expression, unknown field, bad settings).
+# 401/403 (session), 429 (throttled) and 5xx (BRAIN side) are not the simulation's fault.
+REJECTED_SUBMIT_STATUSES = {400, 422}
+
+
 class BrainClient(ABC):
     @abstractmethod
     def login(self) -> None:
@@ -95,6 +106,8 @@ class RequestsBrainClient(BrainClient):
             self.logged_in = False
             self.login()
             response = self._post(self.settings.api_simulate_path, payload)
+        if response.status_code in REJECTED_SUBMIT_STATUSES:
+            raise SimulationRejected(f"Simulation submit failed: status={response.status_code} body={response.text[:1000]}")
         if response.status_code >= 400:
             raise RuntimeError(f"Simulation submit failed: status={response.status_code} body={response.text[:1000]}")
         data = self._safe_json(response)
