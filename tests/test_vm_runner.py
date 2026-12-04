@@ -422,8 +422,33 @@ def test_a_usage_limit_during_the_self_test_is_retried(sandbox: Sandbox, mode: s
 
     assert result.returncode == 1
     assert "unavailable: selftest" in result.stderr
+    assert sandbox.failures() is None
     assert sandbox.stop_text() is None
     assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_a_timeout_keeps_the_unavailable_clock(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    assert sandbox.run(FAKE_CLAUDE_ROUND="crash").returncode == 1
+    since = sandbox.unavailable_since()
+
+    result = sandbox.run(WQ_RUNNER_TIMEOUT="1s", FAKE_CLAUDE_SLEEP="20")
+
+    assert result.returncode == 124
+    assert sandbox.failures() == "1"
+    assert sandbox.unavailable_since() == since
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_a_bad_timeout_setting_is_an_ordinary_failure(sandbox: Sandbox, prepared: bool) -> None:
+    if prepared:
+        assert sandbox.run().returncode == 0  # so the round, not the self-test, hits it
+
+    result = sandbox.run(WQ_RUNNER_TIMEOUT="45x", WQ_RUNNER_MAX_FAILURES="1")
+
+    assert result.returncode == 125
+    assert "unavailable:" not in result.stderr
+    assert "consecutive failures" in (sandbox.stop_text() or "")
 
 
 def test_self_test_succeeding_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:

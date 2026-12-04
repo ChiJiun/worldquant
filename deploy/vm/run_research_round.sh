@@ -267,8 +267,10 @@ effective_status() {
 #   ok          succeeded with at least one guard call
 #   unwired     no guard call although it succeeded or reported more than one
 #               turn: the hook did not run
-#   timeout     no guard call and killed by `timeout` (124, or 137 after SIGKILL):
-#               a hung run is not a usage limit, which fails fast
+#   timeout     no guard call and the code comes from `timeout` itself: 124 or
+#               137 (killed: a hung run is not a usage limit, which fails fast)
+#               or 125 to 127 (`timeout` failed or could not run claude, for
+#               example a bad WQ_RUNNER_TIMEOUT); an ordinary failure
 #   unavailable no guard call, failed with at most one turn (or no JSON): Claude
 #               never got to work (usage limit, logged out, network)
 #   failed      failed after at least one guard call
@@ -277,7 +279,7 @@ classify_outcome() {
     if [ "$1" -eq 0 ]; then echo ok; else echo failed; fi
   elif [ "$1" -eq 0 ] || [ "$(summary_turns "$3")" -gt 1 ]; then
     echo unwired
-  elif [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; then
+  elif { [ "$1" -ge 124 ] && [ "$1" -le 127 ]; } || [ "$1" -eq 137 ]; then
     echo timeout
   else
     echo unavailable
@@ -301,8 +303,6 @@ count_lines() {
 # record_failure <description>: count it and stop the loop at the limit.
 record_failure() {
   local previous failures
-  # Claude did start, so it is available again.
-  rm -f "$UNAVAILABLE_FILE"
   previous="$(cat "$FAIL_FILE" 2>/dev/null)"
   case "$previous" in
     '' | *[!0-9]*) previous=0 ;;
@@ -371,9 +371,10 @@ if [ ! -e "$verified" ]; then
     record_unavailable "selftest $stamp: claude exit=$probe_status before any tool call $probe_summary (stderr: $probe_out.err)"
     exit "$(runner_exit "$probe_status")"
   elif [ "$probe_outcome" = timeout ]; then
-    # Hung before any tool call: no evidence about the guard, but not a usage
-    # limit either, so it counts as an ordinary failure.
-    record_failure "selftest $stamp: claude exit=$probe_status (timeout) before any tool call $probe_summary (stderr: $probe_out.err)"
+    # Hung or not started before any tool call: no evidence about the guard,
+    # and not a usage limit either, so an ordinary failure. It leaves the
+    # unavailable clock alone, since Claude did not get to work.
+    record_failure "selftest $stamp: exit=$probe_status (timeout) before any tool call $probe_summary (stderr: $probe_out.err)"
     exit "$(runner_exit "$probe_status")"
   else
     stop_loop "tool guard self-test failed at $stamp on Claude Code '$claude_version' (claude exit $probe_status, blocked Bash=$bash_denied Read=$read_denied); see $probe_out and $WQ_GUARD_LOG, fix the cause, then delete this file"
@@ -429,8 +430,14 @@ case "$outcome" in
   unavailable)
     record_unavailable "round $stamp exit=$status $summary (stderr: $out.err)"
     ;;
-  *)
+  failed)
+    # Claude did get to work, so it is available again.
+    rm -f "$UNAVAILABLE_FILE"
     record_failure "round $stamp exit=$status simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
+    ;;
+  *)
+    # timeout: an ordinary failure that leaves the unavailable clock alone.
+    record_failure "round $stamp exit=$status (timeout) simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
     ;;
 esac
 
