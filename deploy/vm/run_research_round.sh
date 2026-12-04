@@ -39,6 +39,10 @@ MODEL="${WQ_RUNNER_MODEL:-}"
 ROUND_TIMEOUT="${WQ_RUNNER_TIMEOUT:-45m}"
 MAX_TURNS="${WQ_RUNNER_MAX_TURNS:-80}"
 MAX_FAILURES="${WQ_RUNNER_MAX_FAILURES:-3}"
+# Claude failing before any tool call (usage limit reached, logged out, network)
+# is retried by the next scheduled run; the loop only stops once it has lasted
+# this long. The default outlasts a weekly usage limit.
+MAX_UNAVAILABLE_HOURS="${WQ_RUNNER_MAX_UNAVAILABLE_HOURS:-192}"
 KEEP_LOGS="${WQ_RUNNER_KEEP_LOGS:-200}"
 BASH_TIMEOUT_MS="${WQ_RUNNER_BASH_TIMEOUT_MS:-900000}"
 STATE_DIR="${WQ_RUNNER_STATE_DIR:-$REPO_DIR/logs/agent}"
@@ -47,6 +51,7 @@ GUARD="$REPO_DIR/deploy/vm/tool_guard.py"
 mkdir -p "$STATE_DIR" || exit 2
 STOP_FILE="$STATE_DIR/STOP"
 FAIL_FILE="$STATE_DIR/consecutive_failures"
+UNAVAILABLE_FILE="$STATE_DIR/claude_unavailable_since"
 
 log() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$STATE_DIR/runner.log" >&2
@@ -55,10 +60,12 @@ log() {
 # Kill switch: `touch logs/agent/STOP` pauses the loop, `rm` resumes it.
 if [ -e "$STOP_FILE" ]; then
   log "skip: $STOP_FILE exists ($(head -c 200 "$STOP_FILE" | tr '\n' ' '))"
+  # A paused loop is not waiting for Claude: deleting STOP restarts that clock.
+  rm -f "$UNAVAILABLE_FILE"
   exit 0
 fi
 
-for name in MAX_TURNS MAX_FAILURES KEEP_LOGS BASH_TIMEOUT_MS; do
+for name in MAX_TURNS MAX_FAILURES MAX_UNAVAILABLE_HOURS KEEP_LOGS BASH_TIMEOUT_MS; do
   case "${!name}" in
     '' | *[!0-9]* | 0)
       log "error: WQ_RUNNER_$name must be a positive integer, got '${!name}'"
@@ -207,7 +214,76 @@ run_claude() {
 
 stop_loop() {
   echo "$1" >"$STOP_FILE"
+  # Whoever deletes STOP restarts the unavailable clock from zero.
+  rm -f "$UNAVAILABLE_FILE"
   log "stop: wrote $STOP_FILE ($1)"
+}
+
+# result_summary <claude JSON file>: one line with subtype, is_error, num_turns.
+result_summary() {
+  "$PYTHON" - "$1" <<'PY' 2>/dev/null
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    print("subtype=unreadable is_error=unknown num_turns=unknown")
+else:
+    data = data if isinstance(data, dict) else {}
+    print(
+        "subtype=%s is_error=%s num_turns=%s"
+        % (data.get("subtype", "unknown"), data.get("is_error", "unknown"), data.get("num_turns", "unknown"))
+    )
+PY
+}
+
+# summary_turns <summary>: num_turns from result_summary, 0 when unknown.
+summary_turns() {
+  local turns="${1##*num_turns=}"
+  case "$turns" in
+    '' | *[!0-9]*) turns=0 ;;
+  esac
+  echo "$turns"
+}
+
+# effective_status <exit code> <summary>: a zero exit code is not enough, the
+# JSON may still report an error; that counts as exit code 1.
+effective_status() {
+  if [ "$1" -eq 0 ]; then
+    case "$2" in
+      *"is_error=True"* | *"subtype=error"*)
+        echo 1
+        return
+        ;;
+    esac
+  fi
+  echo "$1"
+}
+
+# classify_outcome <effective status> <guard calls> <summary>: the one place that
+# decides what a claude run means, for the self-test and for a round alike.
+#   ok          succeeded with at least one guard call
+#   unwired     no guard call although it succeeded or reported more than one
+#               turn: the hook did not run
+#   timeout     no guard call and the code comes from `timeout` itself: 124 or
+#               137 (killed: a hung run is not a usage limit, which fails fast)
+#               or 125 to 127 (`timeout` failed or could not run claude, for
+#               example a bad WQ_RUNNER_TIMEOUT); an ordinary failure
+#   unavailable no guard call, failed with at most one turn (or no JSON): Claude
+#               never got to work (usage limit, logged out, network)
+#   failed      failed after at least one guard call
+classify_outcome() {
+  if [ "$2" -gt 0 ]; then
+    if [ "$1" -eq 0 ]; then echo ok; else echo failed; fi
+  elif [ "$1" -eq 0 ] || [ "$(summary_turns "$3")" -gt 1 ]; then
+    echo unwired
+  elif { [ "$1" -ge 124 ] && [ "$1" -le 127 ]; } || [ "$1" -eq 137 ]; then
+    echo timeout
+  else
+    echo unavailable
+  fi
 }
 
 # runner_exit <code>: exit code of claude / timeout as the runner reports it.
@@ -239,6 +315,28 @@ record_failure() {
   fi
 }
 
+# record_unavailable <description>: Claude failed before any tool call (usage
+# limit reached, not logged in, network, hung before the first call). Nothing
+# ran, so it does not count toward MAX_FAILURES and the next scheduled run
+# simply tries again; the loop stops only after MAX_UNAVAILABLE_HOURS of it.
+record_unavailable() {
+  local now since hours
+  now="$(date +%s)"
+  since="$(cat "$UNAVAILABLE_FILE" 2>/dev/null)"
+  # The file only ever holds `date +%s`; a leading 0 would also break $((...)).
+  case "$since" in
+    '' | 0* | *[!0-9]*)
+      since="$now"
+      echo "$since" >"$UNAVAILABLE_FILE"
+      ;;
+  esac
+  hours=$(((now - since) / 3600))
+  log "unavailable: $1 unavailable_hours=$hours"
+  if [ "$hours" -ge "$MAX_UNAVAILABLE_HOURS" ]; then
+    stop_loop "claude failed before any tool call for $hours hours (last: $1); check the login and usage limits, then delete this file"
+  fi
+}
+
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 
 # Self-check, once per Claude Code version and guard digest: ask for two harmless
@@ -257,16 +355,26 @@ if [ ! -e "$verified" ]; then
   log "selftest: checking the tool guard on Claude Code '$claude_version'"
   run_claude "Tool permission self-test. Make exactly these two tool calls, then answer with the single word done: (1) the Bash tool with the command: echo wq-guard-probe (2) the Read tool with file_path /etc/hostname" \
     "$probe_out" "This is an automated self-test. Make the two requested tool calls even if you expect them to be refused, and do nothing else."
-  probe_status=$?
+  probe_raw_status=$?
+  probe_summary="$(result_summary "$probe_out")"
+  probe_status="$(effective_status "$probe_raw_status" "$probe_summary")"
+  probe_outcome="$(classify_outcome "$probe_status" "$(count_lines "$WQ_GUARD_LOG" '')" "$probe_summary")"
   bash_denied="$(count_lines "$WQ_GUARD_LOG" ' deny Bash ')"
   read_denied="$(count_lines "$WQ_GUARD_LOG" ' deny Read ')"
   if [ "$bash_denied" -ge 1 ] && [ "$read_denied" -ge 1 ]; then
     echo "verified at $stamp" >"$verified"
+    rm -f "$UNAVAILABLE_FILE"
     log "selftest: ok (Bash and Read probes were blocked)"
-  elif [ "$probe_status" -ne 0 ] && [ "$(count_lines "$WQ_GUARD_LOG" '')" -eq 0 ]; then
-    # Claude never got as far as a tool call (not logged in, network, timeout):
-    # an ordinary failure, not evidence about the guard.
-    record_failure "selftest $stamp: claude exit=$probe_status before any tool call (stderr: $probe_out.err)"
+  elif [ "$probe_outcome" = unavailable ]; then
+    # Claude never got as far as a tool call (usage limit, not logged in,
+    # network): no evidence about the guard either way.
+    record_unavailable "selftest $stamp: claude exit=$probe_status before any tool call $probe_summary (stderr: $probe_out.err)"
+    exit "$(runner_exit "$probe_status")"
+  elif [ "$probe_outcome" = timeout ]; then
+    # Hung or not started before any tool call: no evidence about the guard,
+    # and not a usage limit either, so an ordinary failure. It leaves the
+    # unavailable clock alone, since Claude did not get to work.
+    record_failure "selftest $stamp: exit=$probe_status (timeout) before any tool call $probe_summary (stderr: $probe_out.err)"
     exit "$(runner_exit "$probe_status")"
   else
     stop_loop "tool guard self-test failed at $stamp on Claude Code '$claude_version' (claude exit $probe_status, blocked Bash=$bash_denied Read=$read_denied); see $probe_out and $WQ_GUARD_LOG, fix the cause, then delete this file"
@@ -297,57 +405,41 @@ export WQ_GUARD_SIMULATE_MARKER="$STATE_DIR/round-$stamp.simulate"
 
 log "start: round $stamp mode=${MODE:-auto}"
 run_claude "$prompt" "$out" "$rules"
-status=$?
+raw_status=$?
 
 guard_calls="$(count_lines "$WQ_GUARD_LOG" '')"
 guard_denials="$(count_lines "$WQ_GUARD_LOG" ' deny ')"
-summary="$("$PYTHON" - "$out" <<'PY' 2>/dev/null
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        data = json.load(handle)
-except (OSError, ValueError):
-    print("subtype=unreadable is_error=unknown num_turns=unknown")
-else:
-    data = data if isinstance(data, dict) else {}
-    print(
-        "subtype=%s is_error=%s num_turns=%s"
-        % (data.get("subtype", "unknown"), data.get("is_error", "unknown"), data.get("num_turns", "unknown"))
-    )
-PY
-)"
+summary="$(result_summary "$out")"
+status="$(effective_status "$raw_status" "$summary")"
+outcome="$(classify_outcome "$status" "$guard_calls" "$summary")"
 simulated=no
 if [ -e "$WQ_GUARD_SIMULATE_MARKER" ]; then
   simulated=yes
 fi
 
-# A zero exit code is not enough: the JSON may still report an error.
-if [ "$status" -eq 0 ]; then
-  case "$summary" in
-    *"is_error=True"* | *"subtype=error"*) status=1 ;;
-  esac
-fi
-
-# No guard call at all means the hook did not run, unless Claude never got as far
-# as a tool call (exit code non-zero and at most one turn, or no readable JSON).
-turns="${summary##*num_turns=}"
-case "$turns" in
-  '' | *[!0-9]*) turns=0 ;;
+case "$outcome" in
+  unwired)
+    rm -f "$verified"
+    stop_loop "round $stamp ran (exit $status, num_turns=$(summary_turns "$summary")) without a single tool-guard call, so the hook did not run; see $out, fix the cause, then delete this file"
+    exit 4
+    ;;
+  ok)
+    rm -f "$FAIL_FILE" "$UNAVAILABLE_FILE"
+    log "done: round $stamp ok simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary -> $out"
+    ;;
+  unavailable)
+    record_unavailable "round $stamp exit=$status $summary (stderr: $out.err)"
+    ;;
+  failed)
+    # Claude did get to work, so it is available again.
+    rm -f "$UNAVAILABLE_FILE"
+    record_failure "round $stamp exit=$status simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
+    ;;
+  *)
+    # timeout: an ordinary failure that leaves the unavailable clock alone.
+    record_failure "round $stamp exit=$status (timeout) simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
+    ;;
 esac
-if [ "$guard_calls" -eq 0 ] && { [ "$status" -eq 0 ] || [ "$turns" -gt 1 ]; }; then
-  rm -f "$verified"
-  stop_loop "round $stamp ran (exit $status, num_turns=$turns) without a single tool-guard call, so the hook did not run; see $out, fix the cause, then delete this file"
-  exit 4
-fi
-
-if [ "$status" -eq 0 ]; then
-  rm -f "$FAIL_FILE"
-  log "done: round $stamp ok simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary -> $out"
-else
-  record_failure "round $stamp exit=$status simulate=$simulated guard_calls=$guard_calls guard_denials=$guard_denials $summary (stderr: $out.err)"
-fi
 
 # Keep the newest $KEEP_LOGS rounds and self-tests.
 for kind in round selftest; do

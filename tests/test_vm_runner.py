@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -81,11 +82,18 @@ elif mode == "simulate-twice":
         tool_call("Bash", {"command": python + " -m app simulate --limit 1 --current-run"})
 # modes "no-hook" / "no-hook-exit1": pretend the hook is not wired and call nothing
 
+# modes "limit" / "limit0": a usage limit before any tool call, JSON error with one turn
+
 result = {"result": "ok", "subtype": "success", "is_error": False, "num_turns": 3}
 if mode in ("error-json", "no-hook-exit1"):
     result.update({"subtype": "error_max_turns", "is_error": True})
+if mode in ("limit", "limit0"):
+    result.update({"result": "usage limit reached", "is_error": True, "num_turns": 1})
+# mode "no-tool-one-turn": succeeds after one turn without any tool call
+if mode == "no-tool-one-turn":
+    result.update({"result": "done", "num_turns": 1})
 print(json.dumps(result))
-sys.exit({"exit1": 1, "no-hook-exit1": 1, "exit3": 3}.get(mode, 0))
+sys.exit({"exit1": 1, "no-hook-exit1": 1, "exit3": 3, "limit": 1}.get(mode, 0))
 '''
 
 
@@ -138,6 +146,10 @@ class Sandbox:
     def stop_text(self) -> str | None:
         path = self.state / "STOP"
         return path.read_text(encoding="utf-8") if path.exists() else None
+
+    def unavailable_since(self) -> str | None:
+        path = self.state / "claude_unavailable_since"
+        return path.read_text(encoding="utf-8").strip() if path.exists() else None
 
 
 @pytest.fixture()
@@ -278,11 +290,13 @@ def test_unwired_hook_fails_the_self_test_and_stops_the_loop(sandbox: Sandbox) -
     assert len(sandbox.prompts()) == 1
 
 
-def test_claude_failing_before_any_tool_call_is_an_ordinary_failure(sandbox: Sandbox) -> None:
+def test_claude_failing_before_any_tool_call_is_retried_without_counting(sandbox: Sandbox) -> None:
     result = sandbox.run(FAKE_CLAUDE_SELFTEST="crash")
 
     assert result.returncode == 1
-    assert sandbox.failures() == "1"
+    assert "unavailable: selftest" in result.stderr
+    assert sandbox.failures() is None
+    assert sandbox.unavailable_since() is not None
     assert sandbox.stop_text() is None
     assert not list(sandbox.state.glob("guard-verified-*"))
     assert len(sandbox.prompts()) == 1
@@ -320,13 +334,170 @@ def test_round_with_turns_but_no_guard_call_stops_the_loop_even_when_it_fails(sa
     assert sandbox.failures() is None
 
 
-def test_round_crashing_before_any_turn_is_an_ordinary_failure(sandbox: Sandbox) -> None:
+def test_round_crashing_before_any_turn_is_retried_without_counting(sandbox: Sandbox) -> None:
     assert sandbox.run().returncode == 0
     result = sandbox.run(FAKE_CLAUDE_ROUND="crash")
 
     assert result.returncode == 1
-    assert sandbox.failures() == "1"
+    assert "unavailable: round" in result.stderr
+    assert sandbox.failures() is None
+    assert sandbox.unavailable_since() is not None
     assert sandbox.stop_text() is None
+
+
+def test_unavailable_claude_never_reaches_the_failure_limit(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    env = {"FAKE_CLAUDE_ROUND": "crash", "WQ_RUNNER_MAX_FAILURES": "1"}
+
+    assert sandbox.run(**env).returncode == 1
+    since = sandbox.unavailable_since()
+    for _ in range(2):
+        assert sandbox.run(**env).returncode == 1
+
+    assert sandbox.stop_text() is None
+    assert sandbox.failures() is None
+    assert sandbox.unavailable_since() == since  # the first failure's time is kept
+    assert sandbox.prompts().count("/worldquant-researcher-workflow") == 4  # every scheduled run tried again
+
+
+def test_unavailable_claude_stops_the_loop_after_the_hour_limit(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    (sandbox.state / "claude_unavailable_since").write_text(f"{int(time.time()) - 3 * 3600}\n", encoding="utf-8")
+
+    result = sandbox.run(FAKE_CLAUDE_ROUND="crash", WQ_RUNNER_MAX_UNAVAILABLE_HOURS="3")
+
+    assert result.returncode == 1
+    assert "before any tool call for 3 hours" in (sandbox.stop_text() or "")
+    assert sandbox.failures() is None
+    assert sandbox.unavailable_since() is None  # deleting STOP restarts the clock
+
+
+def test_unavailable_below_the_hour_limit_keeps_the_loop_running(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    (sandbox.state / "claude_unavailable_since").write_text(f"{int(time.time()) - 2 * 3600}\n", encoding="utf-8")
+
+    assert sandbox.run(FAKE_CLAUDE_ROUND="crash", WQ_RUNNER_MAX_UNAVAILABLE_HOURS="3").returncode == 1
+    assert sandbox.stop_text() is None
+
+
+@pytest.mark.parametrize("mode, code", [("ok", 0), ("exit1", 1)])
+def test_a_round_that_starts_clears_the_unavailable_marker(sandbox: Sandbox, mode: str, code: int) -> None:
+    assert sandbox.run().returncode == 0
+    assert sandbox.run(FAKE_CLAUDE_ROUND="crash").returncode == 1
+    assert sandbox.unavailable_since() is not None
+
+    assert sandbox.run(FAKE_CLAUDE_ROUND=mode).returncode == code
+    assert sandbox.unavailable_since() is None
+
+
+@pytest.mark.parametrize("content", ["x", "09", "0000", ""])
+def test_a_corrupt_unavailable_marker_restarts_the_clock(sandbox: Sandbox, content: str) -> None:
+    assert sandbox.run().returncode == 0
+    (sandbox.state / "claude_unavailable_since").write_text(content + "\n", encoding="utf-8")
+
+    result = sandbox.run(FAKE_CLAUDE_ROUND="crash", WQ_RUNNER_MAX_UNAVAILABLE_HOURS="1")
+
+    assert result.returncode == 1
+    assert "unavailable: round" in result.stderr
+    assert sandbox.stop_text() is None
+    since = sandbox.unavailable_since() or ""
+    assert since.isdigit() and not since.startswith("0")
+
+
+@pytest.mark.parametrize("mode", ["limit", "limit0"])
+def test_a_usage_limit_error_result_is_retried_without_counting(sandbox: Sandbox, mode: str) -> None:
+    assert sandbox.run().returncode == 0
+    result = sandbox.run(FAKE_CLAUDE_ROUND=mode, WQ_RUNNER_MAX_FAILURES="1")
+
+    assert result.returncode == 1
+    assert "unavailable: round" in result.stderr
+    assert sandbox.failures() is None
+    assert sandbox.stop_text() is None
+    assert list(sandbox.state.glob("guard-verified-*"))
+
+
+@pytest.mark.parametrize("mode", ["limit", "limit0", "crash"])
+def test_a_usage_limit_during_the_self_test_is_retried(sandbox: Sandbox, mode: str) -> None:
+    result = sandbox.run(FAKE_CLAUDE_SELFTEST=mode)
+
+    assert result.returncode == 1
+    assert "unavailable: selftest" in result.stderr
+    assert sandbox.failures() is None
+    assert sandbox.stop_text() is None
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_a_timeout_keeps_the_unavailable_clock(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    assert sandbox.run(FAKE_CLAUDE_ROUND="crash").returncode == 1
+    since = sandbox.unavailable_since()
+
+    result = sandbox.run(WQ_RUNNER_TIMEOUT="1s", FAKE_CLAUDE_SLEEP="20")
+
+    assert result.returncode == 124
+    assert sandbox.failures() == "1"
+    assert sandbox.unavailable_since() == since
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_a_bad_timeout_setting_is_an_ordinary_failure(sandbox: Sandbox, prepared: bool) -> None:
+    if prepared:
+        assert sandbox.run().returncode == 0  # so the round, not the self-test, hits it
+
+    result = sandbox.run(WQ_RUNNER_TIMEOUT="45x", WQ_RUNNER_MAX_FAILURES="1")
+
+    assert result.returncode == 125
+    assert "unavailable:" not in result.stderr
+    assert "consecutive failures" in (sandbox.stop_text() or "")
+
+
+def test_self_test_succeeding_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
+    result = sandbox.run(FAKE_CLAUDE_SELFTEST="no-tool-one-turn")
+
+    assert result.returncode == 4
+    assert "self-test failed" in (sandbox.stop_text() or "")
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_round_succeeding_after_one_turn_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    result = sandbox.run(FAKE_CLAUDE_ROUND="no-tool-one-turn")
+
+    assert result.returncode == 4
+    assert "without a single tool-guard call" in (sandbox.stop_text() or "")
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_self_test_timeout_is_an_ordinary_failure(sandbox: Sandbox) -> None:
+    result = sandbox.run(WQ_RUNNER_TIMEOUT="1s", FAKE_CLAUDE_SLEEP="20")
+
+    assert result.returncode == 124
+    assert sandbox.failures() == "1"
+    assert sandbox.unavailable_since() is None
+    assert sandbox.stop_text() is None
+    assert not list(sandbox.state.glob("guard-verified-*"))
+
+
+def test_a_paused_loop_restarts_the_unavailable_clock(sandbox: Sandbox) -> None:
+    assert sandbox.run().returncode == 0
+    (sandbox.state / "claude_unavailable_since").write_text(f"{int(time.time()) - 200 * 3600}\n", encoding="utf-8")
+    (sandbox.state / "STOP").write_text("paused by the user\n", encoding="utf-8")
+
+    assert sandbox.run().returncode == 0  # skipped
+    assert sandbox.unavailable_since() is None
+
+    (sandbox.state / "STOP").unlink()
+    assert sandbox.run(FAKE_CLAUDE_ROUND="crash").returncode == 1
+    assert sandbox.stop_text() is None
+
+
+def test_self_test_failing_after_turns_without_a_guard_call_stops_the_loop(sandbox: Sandbox) -> None:
+    result = sandbox.run(FAKE_CLAUDE_SELFTEST="no-hook-exit1")
+
+    assert result.returncode == 4
+    assert "self-test failed" in (sandbox.stop_text() or "")
+    assert sandbox.unavailable_since() is None
+    assert not list(sandbox.state.glob("guard-verified-*"))
 
 
 def test_self_test_blocks_simulate(sandbox: Sandbox) -> None:
@@ -403,7 +574,7 @@ def test_a_corrupt_failure_counter_is_treated_as_zero(sandbox: Sandbox) -> None:
     assert sandbox.failures() == "1"
 
 
-@pytest.mark.parametrize("name", ["WQ_RUNNER_MAX_FAILURES", "WQ_RUNNER_MAX_TURNS", "WQ_RUNNER_KEEP_LOGS", "WQ_RUNNER_BASH_TIMEOUT_MS"])
+@pytest.mark.parametrize("name", ["WQ_RUNNER_MAX_FAILURES", "WQ_RUNNER_MAX_UNAVAILABLE_HOURS", "WQ_RUNNER_MAX_TURNS", "WQ_RUNNER_KEEP_LOGS", "WQ_RUNNER_BASH_TIMEOUT_MS"])
 @pytest.mark.parametrize("value", ["abc", "0", "-1", "1.5"])
 def test_non_integer_limits_are_rejected_before_anything_runs(sandbox: Sandbox, name: str, value: str) -> None:
     result = sandbox.run(**{name: value})
@@ -413,13 +584,15 @@ def test_non_integer_limits_are_rejected_before_anything_runs(sandbox: Sandbox, 
     assert sandbox.calls() == []
 
 
-def test_round_timeout_is_a_failure(sandbox: Sandbox) -> None:
+def test_round_timeout_is_an_ordinary_failure(sandbox: Sandbox) -> None:
     assert sandbox.run().returncode == 0  # self-test done, marker written
 
     result = sandbox.run(WQ_RUNNER_TIMEOUT="1s", FAKE_CLAUDE_SLEEP="20")
 
     assert result.returncode == 124
     assert sandbox.failures() == "1"
+    assert sandbox.unavailable_since() is None
+    assert sandbox.stop_text() is None
 
 
 def test_old_round_files_are_pruned(sandbox: Sandbox) -> None:
