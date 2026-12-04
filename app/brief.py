@@ -23,6 +23,7 @@ from app.correlations import (
     load_correlation_cache,
     self_correlation_max,
 )
+from app.ga import summarize_ga_runs
 from app.models import utc_now_iso
 from app.research import _existing_family_memory_path, _is_mock_candidate, _load_memory
 from app.research_paths import research_paths
@@ -88,6 +89,7 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
             "cached_alphas": cached,
             "self_corr_threshold": SELF_CORRELATION_THRESHOLD,
         },
+        "ga": summarize_ga_runs(research_dir),
     }
 
 

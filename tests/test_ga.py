@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import csv
+import itertools
+import json
+from pathlib import Path
+
+import pytest
+
+from app.api import MockBrainClient
+from app.brief import build_research_brief
+from app.cli import main
+from app.ga import GaParams, GaRunner, load_template, score_of
+from app.research import _decision_from_result, passes_alpha_gate
+from app.sim_lock import LOCK_NAME, fcntl
+
+TEMPLATE = {
+    "template": "<sign> * rank(ts_delta(<field>, <days>))",
+    "gene_pool": {
+        "<sign>": ["1", "-1"],
+        "<field>": ["close", "volume", "returns", "vwap"],
+        "<days>": ["5", "10", "20", "60"],
+    },
+}
+SMALL = GaParams(population=6, parents=3, generations=3, mutation_rate=0.2, patience=5, seed=7)
+
+
+def _template(tmp_path: Path, data=None) -> Path:
+    path = tmp_path / "template.json"
+    path.write_text(json.dumps(data or TEMPLATE), encoding="utf-8")
+    return path
+
+
+class CountingClient(MockBrainClient):
+    def __init__(self, fail_with=None):
+        super().__init__()
+        self.submitted = []
+        self.fail_with = list(fail_with or [])
+
+    def simulate(self, candidate):
+        if self.fail_with:
+            raise self.fail_with.pop(0)
+        self.submitted.append(candidate.expression)
+        return super().simulate(candidate)
+
+
+def _rows(run_dir: Path):
+    return [json.loads(line) for line in (run_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def _passed(settings):
+    path = settings.research_dir / "logs" / "passed_alphas.csv"
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        ([], "JSON object"),
+        ({"template": "", "gene_pool": {"<a>": ["1"]}}, "non-empty string"),
+        ({"template": "rank(<a>)", "gene_pool": {}}, "non-empty object"),
+        ({"template": "rank(<a>)", "gene_pool": {"<b>": ["1"]}}, "differ"),
+        ({"template": "rank(<a>)", "gene_pool": {"<a>": []}}, "non-empty list"),
+        ({"template": "rank(<a>)", "gene_pool": {"<a>": ["<b>"]}}, "placeholders"),
+        ({"template": "rank(<a>)", "gene_pool": {"<a>": ["1"]}, "settings": []}, "settings"),
+    ],
+)
+def test_load_template_rejects_bad_files(tmp_path, data, message):
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_template(path)
+
+
+def test_load_template_reads_the_zip_style_format(tmp_path):
+    template = load_template(_template(tmp_path))
+
+    assert template.search_space() == 32
+    assert template.expression({"<sign>": "-1", "<field>": "close", "<days>": "5"}) == "-1 * rank(ts_delta(close, 5))"
+
+
+def test_a_run_simulates_every_child_once_and_records_passed_alphas(settings, tmp_path):
+    client = CountingClient()
+
+    report = GaRunner(settings, client).run("r1", _template(tmp_path), SMALL)
+
+    run_dir = settings.research_dir / "ga" / "r1"
+    rows = _rows(run_dir)
+    assert report["runs"][0]["status"] in {"finished", "early_stopped", "exhausted"}
+    assert len(client.submitted) == len(set(client.submitted)) == report["simulations"]
+    assert {row["generation"] for row in rows} <= {1, 2, 3}
+    assert json.loads((run_dir / "config.json").read_text(encoding="utf-8"))["params"]["population"] == 6
+    passed = _passed(settings)
+    passed_rows = [row for row in rows if row.get("passed")]
+    assert len(passed) == len(passed_rows) > 0
+    assert {row["family"] for row in passed} == {"ga:r1"}
+    assert {row["source"] for row in passed} == {"mock"}
+    # GA never writes family memory or the decisions log
+    assert not (settings.research_dir / "state" / "family_memory.json").exists()
+    assert not (settings.research_dir / "logs" / "experiment_decisions.jsonl").exists()
+
+
+def test_a_paused_run_resumes_to_the_same_result_as_an_uninterrupted_one(settings, tmp_path):
+    template = _template(tmp_path)
+    whole = GaRunner(settings, CountingClient())
+    whole.run("whole", template, SMALL)
+
+    other = settings.research_dir.parent / "other"
+    settings.research_dir = other
+    pieces_client = CountingClient()
+    statuses = []
+    for _ in range(40):
+        report = GaRunner(settings, pieces_client).run("whole", template, SMALL, max_simulations=2)
+        statuses.append(report["runs"][0]["status"])
+        if statuses[-1] != "paused":
+            break
+
+    first = [(row["generation"], row["expression"]) for row in _rows(settings.research_dir.parent / "research" / "ga" / "whole")]
+    second = [(row["generation"], row["expression"]) for row in _rows(other / "ga" / "whole")]
+    assert "paused" in statuses and statuses[-1] != "paused"
+    assert first == second
+    assert len(pieces_client.submitted) == len(set(pieces_client.submitted))
+
+
+def test_an_expression_is_never_simulated_twice_across_runs(settings, tmp_path):
+    template = _template(tmp_path)
+    client = CountingClient()
+    GaRunner(settings, client).run("a", template, SMALL)
+    GaRunner(settings, client).run("b", template, GaParams(**{**SMALL.__dict__, "seed": 99}))
+
+    assert len(client.submitted) == len(set(client.submitted))
+    reused = [row for row in _rows(settings.research_dir / "ga" / "b") if row["reused"]]
+    assert all(row["score"] is not None for row in reused)
+
+
+def test_forever_keeps_starting_runs_until_the_search_space_is_used_up(settings, tmp_path):
+    client = CountingClient()
+
+    report = GaRunner(settings, client).run("loop", _template(tmp_path), SMALL, forever=True)
+
+    names = [run["run"] for run in report["runs"]]
+    assert names[0] == "loop" and names[1] == "loop-2"
+    assert report["runs"][-1]["status"] == "exhausted"
+    assert len(client.submitted) == len(set(client.submitted)) == 32
+
+    again = GaRunner(settings, client).run("loop", None, SMALL, forever=True)
+    assert again["runs"][0]["run"] == names[-1]
+    assert again["simulations"] == 0
+
+
+def _seed(settings, run):
+    return json.loads((settings.research_dir / "ga" / run / "config.json").read_text(encoding="utf-8"))["params"]["seed"]
+
+
+def test_forever_continues_the_seed_of_the_run_it_resumes(settings, tmp_path):
+    first = GaRunner(settings, CountingClient()).run("s", _template(tmp_path), SMALL, forever=True, max_simulations=20)
+    assert [run["run"] for run in first["runs"]] == ["s", "s-2"]
+    assert first["runs"][-1]["status"] == "paused"
+
+    GaRunner(settings, CountingClient()).run("s", None, SMALL, forever=True)
+
+    names = sorted(path.name for path in (settings.research_dir / "ga").iterdir() if path.is_dir())
+    seeds = {name: _seed(settings, name) for name in names}
+    assert seeds["s"] == SMALL.seed and seeds["s-2"] == SMALL.seed + 1
+    if "s-3" in seeds:
+        assert seeds["s-3"] == SMALL.seed + 2
+
+
+def test_the_stop_file_pauses_before_any_simulation(settings, tmp_path):
+    (settings.research_dir / "ga").mkdir(parents=True)
+    (settings.research_dir / "ga" / "STOP").write_text("paused\n", encoding="utf-8")
+    client = CountingClient()
+
+    report = GaRunner(settings, client).run("r", _template(tmp_path), SMALL)
+
+    assert report["runs"][0]["status"] == "paused"
+    assert "paused" in report["runs"][0]["reason"]
+    assert client.submitted == []
+
+
+def test_a_throttled_submit_waits_and_retries(settings, tmp_path):
+    client = CountingClient(fail_with=[RuntimeError("Simulation submit failed: status=429 body=slow down")] * 2)
+    sleeps = []
+
+    GaRunner(settings, client, sleep=sleeps.append).run("t", _template(tmp_path), SMALL, max_simulations=1)
+
+    assert sleeps == [60.0, 120.0]
+    rows = _rows(settings.research_dir / "ga" / "t")
+    assert len(rows) == 1 and "error_type" not in rows[0]
+
+
+def test_a_throttled_poll_is_an_error_and_does_not_resubmit(settings, tmp_path):
+    class PollThrottled(CountingClient):
+        def poll(self, simulation_id):
+            raise RuntimeError("Simulation poll failed: status=429 body=slow down")
+
+    client = PollThrottled()
+    sleeps = []
+
+    GaRunner(settings, client, sleep=sleeps.append).run("p", _template(tmp_path), SMALL, max_simulations=1)
+
+    assert sleeps == [] and len(client.submitted) == 1
+    rows = _rows(settings.research_dir / "ga" / "p")
+    assert len(rows) == 1 and rows[0]["error_type"] == "RuntimeError"
+
+
+def test_a_failed_child_is_recorded_and_the_run_goes_on(settings, tmp_path):
+    client = CountingClient(fail_with=[RuntimeError("Simulation submit failed: status=400 body=bad expression")])
+
+    GaRunner(settings, client).run("e", _template(tmp_path), SMALL, max_simulations=3)
+
+    rows = _rows(settings.research_dir / "ga" / "e")
+    assert rows[0]["error_type"] == "RuntimeError" and rows[0]["score"] is None
+    assert len(rows) == 3
+
+
+def test_consecutive_errors_write_the_stop_file(settings, tmp_path):
+    client = CountingClient(fail_with=[RuntimeError("Login failed")] * 5)
+
+    with pytest.raises(RuntimeError, match="ga-run stopped"):
+        GaRunner(settings, client, max_consecutive_errors=3).run("x", _template(tmp_path), SMALL)
+
+    assert "3 consecutive simulation errors" in (settings.research_dir / "ga" / "STOP").read_text(encoding="utf-8")
+
+
+def test_early_stop_needs_patience_generations_without_a_better_mean():
+    runner_stop = GaRunner._early_stop
+    params = GaParams(patience=2)
+    assert not runner_stop({"mean_scores": [1.0, 1.2]}, params)
+    assert not runner_stop({"mean_scores": [1.0, 1.1, 1.2]}, params)
+    assert runner_stop({"mean_scores": [1.0, 1.3, 1.2, 1.1]}, params)
+    assert not runner_stop({"mean_scores": [1.0, None, 1.3, 1.2]}, params)
+
+
+def test_score_is_fitness_minus_failed_checks():
+    assert score_of({"fitness": 1.5, "checks_failed": 1}) == 0.5
+    assert score_of({"fitness": 1.5}) == 1.5
+    assert score_of({"fitness": None}) is None
+    assert score_of({"fitness": float("nan")}) is None
+
+
+def test_pass_gate_matches_the_recorder_decision():
+    values = {
+        "fitness": [None, 0.9, 1.0, 1.21, 1.5],
+        "sharpe": [None, 1.0, 1.25, 2.0],
+        "turnover": [None, 0.2, 0.39, 0.45],
+        "checks_failed": [0, 1],
+    }
+    for combo in itertools.product(*values.values()):
+        metrics = dict(zip(values, combo))
+        decision = _decision_from_result({"family": "f", "metrics": metrics}, {"families": {}})
+        assert passes_alpha_gate(metrics) == (decision["decision"] == "validate_best_candidate"), metrics
+
+
+@pytest.mark.parametrize("bad", [GaParams(population=1), GaParams(parents=1), GaParams(population=4, parents=5), GaParams(mutation_rate=1.5), GaParams(generations=0), GaParams(patience=0)])
+def test_bad_parameters_are_rejected(settings, tmp_path, bad):
+    with pytest.raises(ValueError):
+        GaRunner(settings, CountingClient()).run("p", _template(tmp_path), bad)
+
+
+def test_bad_run_names_and_missing_templates_are_rejected(settings, tmp_path):
+    runner = GaRunner(settings, CountingClient())
+    for name in ["", "../x", "a/b", "-x", "x" * 65]:
+        with pytest.raises(ValueError, match="run name"):
+            runner.run(name, _template(tmp_path), SMALL)
+    with pytest.raises(ValueError, match="--template"):
+        runner.run("new", None, SMALL)
+
+
+def test_research_brief_summarizes_ga_runs(settings, tmp_path):
+    GaRunner(settings, CountingClient()).run("r1", _template(tmp_path), SMALL)
+
+    brief = build_research_brief(settings.research_dir)
+
+    assert brief["ga"]["run_count"] == 1
+    run = brief["ga"]["runs"][0]
+    assert run["run"] == "r1" and run["simulations"] > 0 and len(run["best"]) == 3
+    scores = [item["score"] for item in run["best"]]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_research_brief_without_ga(tmp_path):
+    assert build_research_brief(tmp_path / "research")["ga"] == {"run_count": 0, "runs": [], "stop_file": False}
+
+
+@pytest.mark.skipif(fcntl is None, reason="the simulation lock is POSIX only")
+def test_simulations_run_under_the_shared_lock(settings, tmp_path):
+    GaRunner(settings, CountingClient()).run("l", _template(tmp_path), SMALL, max_simulations=1)
+
+    assert (settings.log_dir / LOCK_NAME).exists()
+
+
+def test_cli_refuses_the_mock_client_without_allow_mock(settings, monkeypatch, tmp_path):
+    monkeypatch.chdir(settings.candidate_file.parent.parent)
+    template = _template(tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        main(["ga-run", "--run-name", "c", "--template", str(template)])
+    assert exc.value.code == 2
+
+
+def test_cli_runs_with_allow_mock_and_reports_errors(settings, monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(settings.candidate_file.parent.parent)
+    monkeypatch.setenv("WQ_POLL_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("WQ_RATE_LIMIT_SECONDS", "0")
+    template = _template(tmp_path)
+
+    assert main(["ga-run", "--run-name", "c", "--template", str(template), "--population", "4", "--parents", "2", "--generations", "1", "--allow-mock"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["simulations"] == 4
+
+    assert main(["ga-run", "--run-name", "missing", "--allow-mock"]) == 1
+    assert "--template" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit):
+        main(["ga-run", "--run-name", "c", "--allow-mock", "--max-simulations", "0"])
+
+
+def test_the_tracked_example_template_loads():
+    example = Path(__file__).resolve().parents[1] / "config" / "ga_template.example.json"
+
+    assert load_template(example).search_space() == 288

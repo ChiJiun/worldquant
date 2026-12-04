@@ -16,6 +16,7 @@ Runtime artifacts are intentionally ignored by git.
 | Submission tracker | `research/submissions/submitted_alphas.csv` | manual / submission workflow |
 | Correlation cache | `research/state/alpha_correlations.json` | `fetch-correlations` command |
 | Working notes | `research/notes/hypotheses.md` | researcher |
+| Genetic algorithm runs | `research/ga/<run>/` | `ga-run` command |
 
 If a result should be shared, summarize it in `docs/` or place a sanitized miniature example under `research/examples/`.
 
@@ -23,9 +24,20 @@ If a result should be shared, summarize it in `docs/` or place a sanitized minia
 
 `passed_alphas.csv` columns (`PASSED_FIELDS` in `app/research.py`): `recorded_at`, `candidate_id`, `family`, `expression`, `result_id`, `sharpe`, `fitness`, `returns`, `drawdown`, `turnover`, `decision`, `source`. `failed_alphas.csv` adds `dominant_bottleneck`, `error_type`, `error`.
 
-`source` is `live` for results fetched from BRAIN and `mock` for rows written by `python -m app simulate --allow-mock` (the `MockBrainClient`); the same tag is stored in every `experiment_decisions.jsonl` row. `select-alphas` skips `source=mock` rows and reports how many it skipped as `mock_rows_skipped`. A CSV written before the column existed is upgraded on the next append: the header gains `source` and existing rows keep an empty value, which readers treat as `live` (the file is rewritten through a temporary file in the same directory, given the original's permission bits and swapped in with `os.replace`, so an interrupted upgrade leaves the original intact). Readers open these CSVs as `utf-8-sig`, so a UTF-8 BOM left by Excel is ignored and dropped by the rewrite. A header with columns the code does not know, or with a repeated column name, is kept as is; the new rows are appended with that header, their values for missing columns (including `source`) are dropped, and the recorder logs a WARNING. `record-passed-alpha` always writes `live` because it requires a BRAIN alpha id.
+`source` is `live` for results fetched from BRAIN by `simulate`, `ga` for BRAIN results found by `python -m app ga-run` (only in `passed_alphas.csv`; see "Genetic Algorithm Runs") and `mock` for rows written under the `MockBrainClient` (`simulate --allow-mock`, `ga-run --allow-mock`); the `simulate` tag is also stored in every `experiment_decisions.jsonl` row. `select-alphas` skips `source=mock` rows and treats `ga` like `live` and reports how many it skipped as `mock_rows_skipped`. A CSV written before the column existed is upgraded on the next append: the header gains `source` and existing rows keep an empty value, which readers treat as `live` (the file is rewritten through a temporary file in the same directory, given the original's permission bits and swapped in with `os.replace`, so an interrupted upgrade leaves the original intact). Readers open these CSVs as `utf-8-sig`, so a UTF-8 BOM left by Excel is ignored and dropped by the rewrite. A header with columns the code does not know, or with a repeated column name, is kept as is; the new rows are appended with that header, their values for missing columns (including `source`) are dropped, and the recorder logs a WARNING. `record-passed-alpha` always writes `live` because it requires a BRAIN alpha id.
 
 `experiment_decisions.jsonl` rows for simulated results carry `latest_vs_parent`; when the parent was found in the decisions log or in one of the CSVs rather than in `family_memory.json`, that block has `reference_found_in` with the path of the file it came from. This is unrelated to `source`: `found_in` / `reference_found_in` name a file, `source` says `live` or `mock`.
+
+## Genetic Algorithm Runs
+
+`python -m app ga-run --run-name <run>` keeps everything under `research/ga/<run>/` and appends only:
+
+- `config.json`: `created_at`, `template_file`, `template`, `gene_pool`, `settings` (simulation settings override, may be empty), `params` (`population`, `parents`, `generations`, `mutation_rate`, `patience`, `seed`) and `search_space` (number of distinct genomes). A resumed run uses this file, not the command-line options.
+- `generation-<g>.json`: the list of genomes (`{slot: value}`) bred for generation `g`, written before any of them is simulated, so a resumed run simulates the same children.
+- `results.jsonl`: one row per child: `recorded_at`, `run`, `generation`, `index`, `genome`, `expression`, `result_id` (md5 of the expression, first 12 hex digits), `score` (Fitness minus 1 per failed check; `null` without a Fitness) and `reused`. A simulated row adds `candidate_id` (`GA_<run>_g<g>_<index>`), `alpha_id`, `metrics` (without BRAIN's `raw` payload for live results) and `passed: true` when it passed the pass-alpha gate; a failed one adds `error_type` and `error`. A `reused: true` row copies the score of an expression some GA run already simulated; it was not sent to BRAIN.
+- `state.json`: `generation` (last finished generation), `mean_scores` (one per generation), `status` (`running`, `finished`, `early_stopped`, `exhausted`) and `updated_at`.
+
+`research/ga/STOP` pauses every run (written by hand, or by `ga-run` after 10 consecutive simulation errors with the reason inside). Results that pass the pass-alpha gate are also appended to `research/logs/passed_alphas.csv` with `family=ga:<run>`, `decision=validate_best_candidate`, the BRAIN alpha id as `result_id`, and `source=ga`. GA never writes `family_memory.json`, `experiment_decisions.jsonl` or `failed_alphas.csv`. `python -m app research-brief` reports the newest runs under `ga` (`run_count`, `runs` with status, generation, simulation / error / passed counts and the three best rows, and `stop_file`).
 
 ## Submit Queue Gates
 

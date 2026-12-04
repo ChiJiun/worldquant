@@ -1,0 +1,14 @@
+{
+  "template": "<sign>group_neutralize(rank(<ts_op>(<signal>, <days>)), <group>)",
+  "gene_pool": {
+    "<sign>": ["", "-"],
+    "<ts_op>": ["ts_mean", "ts_delta", "ts_rank", "ts_std_dev"],
+    "<signal>": ["returns", "close / vwap", "volume / adv20"],
+    "<days>": ["5", "10", "20", "60"],
+    "<group>": ["industry", "subindustry", "sector"]
+  },
+  "settings": {
+    "decay": 4,
+    "neutralization": "SUBINDUSTRY"
+  }
+}

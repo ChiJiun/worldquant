@@ -55,6 +55,8 @@ Python 程式。現在只保留：
 - `selection.py`: 對 passed alphas 做 fingerprint、相關性 clustering、submit queue。
 - `correlations.py`: 解析 BRAIN self/prod correlation 回應、維護 `research/state/alpha_correlations.json` 快取。
 - `research_paths.py`: 集中定義 `research/` 新 layout，並保留舊路徑 fallback。
+- `ga.py`: 模板基因演算法（`ga-run`），一次 simulate 一條，結果寫在 `research/ga/`。
+- `sim_lock.py`: 跨程序的 simulate 鎖，讓 `ga-run` 與研究員的 `simulate` 不會同時送出。
 - `cli.py`: CLI entry point。
 
 ```text
@@ -106,12 +108,13 @@ research/
 - `research/logs/validation_reports.*`: validation report，只有指定 `--write-artifact` 時才寫入。
 - `research/submissions/submitted_alphas.csv`: 本機提交追蹤。
 - `research/notes/hypotheses.md`: working notes；要公開時請整理到 `docs/` 或 `research/examples/`。
+- `research/ga/`: `ga-run` 的模板（`templates/`）、每個 run 的 `config.json`、`generation-<g>.json`、`results.jsonl`、`state.json`，以及暫停用的 `STOP`。
 
 ```text
 config/
 ```
 
-保留 BRAIN fields/operators catalog。現在不依賴 template 設定。
+保留 BRAIN fields/operators catalog（`fields.json`），以及 `ga-run` 的範例模板 `ga_template.example.json`。
 
 ```text
 docs/
@@ -335,6 +338,23 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 
 在 `WQ_DRY_RUN=true` 或 `WQ_CLIENT_MODE=mock` 下，`simulate` 會直接報錯（exit code 2）而不會送出 mock 結果，避免把合成數據寫進真實研究日誌。只有為了跑通流程時加 `--allow-mock`：此時 recorder 會在 `research/logs/experiment_decisions.jsonl` 與 `passed_alphas.csv` / `failed_alphas.csv` 的 `source` 欄標 `mock`（真實結果是 `live`），`outputs/current_run/summary.json` 也會帶 `source`，而 `select-alphas` 會跳過 `source=mock` 的列。舊的 CSV 沒有 `source` 欄，第一次 append 時會補上欄位（先寫到同目錄的暫存檔再整個換掉並保留原檔權限，中途中斷不會留下半檔），舊列留空並視為 live；Excel 另存時加在檔頭的 UTF-8 BOM 會被忽略（`passed_alphas.csv` / `failed_alphas.csv` / `submitted_alphas.csv` 的讀取端一律用 `utf-8-sig`），升級重寫後就不再有 BOM。CSV 的 header 若含程式不認識的欄位、或有重複的欄名，則不升級、照既有 header append，新列裡對不上的欄（含 `source`）會被丟掉並印一行 WARNING 到 stderr。
 
+模板基因演算法（GA）：在不呼叫 LLM 的情況下讓 BRAIN 持續 simulate。會打 live BRAIN API：
+
+```powershell
+C:\Users\USER\anaconda3\python.exe -m app ga-run --run-name ga --template research/ga/templates/default.json --forever
+C:\Users\USER\anaconda3\python.exe -m app ga-run --run-name ga --forever --max-simulations 20
+```
+
+- 模板是一個 JSON：`template` 是帶 `<slot>` 的 FASTEXPR（可以多行、含賦值語句），`gene_pool` 列出每個 slot 可選的值，兩邊的 slot 必須一模一樣，值裡不能再有 `<slot>`；選填的 `settings` 會覆寫這個 run 每次 simulate 的設定（欄位同 candidate metadata 的 `simulation_settings`）。範例在 `config/ga_template.example.json`（只用通用欄位）；真正要跑的模板放在 `research/ga/templates/`（gitignore，不進版控）。
+- 每代 `--population` 個子代（預設 60）：第一代隨機，之後從上一代分數最高、expression 不重複的 `--parents` 條（預設 15）逐 slot 均勻交配，每個 slot 以 `--mutation-rate`（預設 0.1）重抽。分數是 Fitness 減去每個失敗的 BRAIN check 1 分。一個 run 跑滿 `--generations` 代（預設 20），或連續 `--patience` 代（預設 3）平均分數都沒超過之前的最佳就提早結束（`early_stopped`）。一整代都只產生已經 simulate 過的 expression 時標成 `exhausted`。
+- 一次只 simulate 一條。送出與 poll 期間持有 `logs/brain_simulate.lock`（`WQ_LOG_DIR` 下，只在有 `fcntl` 的 POSIX 系統生效），研究員的 `simulate` 也走同一把鎖，所以 GA 與每小時一輪的研究員不會同時有模擬在跑；誰先拿到鎖誰先送，另一方等它這一條跑完。
+- 任何 GA run 已有結果的 expression 不會再 simulate（只有錯誤的那幾條之後可能重試）。每一代的子代第一次產生時就存檔，所以程序被砍掉後重跑同一個 `--run-name` 會從中斷處接著跑、送出同一批子代；已存在的 run 會忽略 `--template` 與 GA 參數，沿用 `config.json`。
+- `--forever`：一個 run 正常結束或提早結束後，接著開 `<run-name>-2`、`-3`……，seed 從上一個 run 加 1；有給 `--template` 就用它（改了模板檔，下一個 run 就會用新模板），沒給就沿用剛結束那個 run 的模板。重跑時從最新的那個 run 接著跑。遇到 `exhausted` 就停在那裡，因為同一個模板再開新 run 也找不到新的 expression。
+- 暫停：`research/ga/STOP` 存在時，在下一次送出前停下（狀態 `paused`、exit code 0）。連續 10 次 simulate 錯誤時會自己寫這個檔並以 exit code 1 結束，修好原因後刪掉它才會繼續。送出時 BRAIN 回 429 會以 60 秒起跳、每次加倍、上限 30 分鐘的間隔重送，不算錯誤；poll 或抓結果時的 429 發生在 BRAIN 已接受模擬之後，重送會重複模擬，所以記成一般錯誤。`--max-simulations N` 只限制這一次呼叫最多新送出幾條（狀態同樣是 `paused`）。
+- 結果寫在 `research/ga/<run>/`，只有通過 pass-alpha 門檻（沒有失敗的 check，且 Fitness >= 1.0 與 Sharpe >= 1.25，或 Fitness > 1.2 與 Turnover < 40%，和 recorder 判斷 `validate_best_candidate` 的條件相同）的才另外寫進 `research/logs/passed_alphas.csv`：`source=ga`、`family=ga:<run>`、`decision=validate_best_candidate`、`result_id` 是 BRAIN alpha id。GA 不寫 `family_memory.json`、`experiment_decisions.jsonl` 與 `failed_alphas.csv`。`select-alphas` 把 `source=ga` 當成真實結果處理。
+- dry-run / mock 下沒帶 `--allow-mock` 會以 exit code 2 拒絕；帶了也只能對暫存的 `WQ_RESEARCH_DIR` 跑（同上方 simulate 的 smoke run 做法），寫進 `passed_alphas.csv` 的列會標 `source=mock`。
+- 輸出是各 run 的 `status`（`finished` / `early_stopped` / `exhausted` / `paused`）、目前代數與這次新送出的 simulate 數。`research-brief` 的 `ga` 段會列出最近的 GA run 與各自分數最高的三條。
+
 `research/state/family_memory.json` 不是合法 JSON 時，`simulate` 會印 `error: family memory file is corrupt ...` 並以 exit code 1 結束、不會覆蓋那個檔；此時 simulate 的結果已寫進 `outputs/`（`simulate_results.jsonl` 與 `current_run/`），但 research 日誌（`family_memory.json`、`experiment_decisions.jsonl`、`passed_alphas.csv` / `failed_alphas.csv`）沒有記錄；修好檔案後重跑會再 simulate 一次（live 下是再打一次 BRAIN API）。
 
 策略型 simulation settings 不建議寫在 `.env`。`.env` 只放帳密、API、timeout、路徑等執行環境；Instrument Type、Region、Universe、Language、Decay、Delay、Truncation、Neutralization、Pasteurization、Lookback、Max Trade、Max Position 由 LLM 依策略在每次實驗指定。
@@ -502,7 +522,7 @@ LLM 只能做研究判斷，不直接替代回測或 validation。
 
 ### Submit Queue Gate
 
-`python -m app select-alphas` 不是單純排序 passed alpha。讀 `passed_alphas.csv` 時先排除 `source=mock` 的列（`simulate --allow-mock` 寫出的合成結果；報告與 `correlation_report.md` 會印 `mock_rows_skipped`，沒有 `source` 欄的舊列視為 live），然後做三層 gate：
+`python -m app select-alphas` 不是單純排序 passed alpha。讀 `passed_alphas.csv` 時先排除 `source=mock` 的列（`simulate --allow-mock` 或 `ga-run --allow-mock` 寫出的合成結果；`ga-run` 的真實結果是 `source=ga`，和 `live` 一樣進入選股；報告與 `correlation_report.md` 會印 `mock_rows_skipped`，沒有 `source` 欄的舊列視為 live），然後做三層 gate：
 
 1. **變體內選 best**：兩條 alpha 只要任一訊號過門檻就進同一 cluster：BRAIN self-correlation 快取裡彼此的 |correlation| >= 0.7，或表達式結構相似度（同 parent、同 core signal/direction、field/operator Jaccard）>= 0.85。注意 BRAIN self-correlation 只會列出該帳號已提交的 alpha，兩條尚未提交的候選不會互相出現，所以候選之間的 clustering 實務上多半仍是結構代理在做。每個 cluster 只保留 quality score 最高者。`outputs/alpha_correlation_matrix.csv` 裡只有平台值過門檻的配對寫平台值，其他配對一律寫結構分數，不混用尺度。
 2. **經濟意涵檢查**：candidate 的 expression fingerprint 必須和 family/hypothesis 的 core signal 一致；例如 news hypothesis 不應最後變成純 return-reversal。
@@ -543,12 +563,14 @@ C:\Users\USER\anaconda3\python.exe -m app select-alphas --finalize-run --clear-c
 - 一輪跑到一半（已呼叫過工具）才撞到額度，仍算一般失敗；如果一輪就需要超過一個額度週期，會每輪都中途失敗並在 `WQ_RUNNER_MAX_FAILURES` 輪後停機，這時調低 `WQ_RUNNER_MAX_TURNS` 或改用較省的 `WQ_RUNNER_MODEL`。Claude 帳號若開了 usage credits（額外用量），撞到額度後不會停，而是改為計費繼續跑，runner 不會進入上述的等待。
 - 不會提交 alpha（CLI 沒有提交指令）；守門員在正式那一輪只放行一次 `simulate`（自我檢測時一次都不放行），而且必須帶 `--limit 1`，`--allow-mock`、`--expression`、`--input` 不在選項清單裡（縮寫與重複選項也會被擋），所以一輪最多送出 `data/candidates.jsonl` 的一條候選。提交仍是人工步驟。
 - BRAIN 帳密只放在 VM 上的 `.env`，Claude token 放在 `~/.config/wq-runner/env`，兩者都不進版控。VM 開始跑之後，研究資料以 VM 上的 `research/` 為準。
+- 基因演算法另外用 `deploy/vm/run_ga.sh` 常駐：cron 每幾分鐘以 `flock -n` 呼叫一次，同時最多一個 `ga-run --forever` 在跑，程序結束或重開機後下一次排程會接著跑。preflight 與研究 runner 相同（不是 live 就以 exit code 3 結束）；模板路徑、run 名稱與額外參數用 `WQ_GA_TEMPLATE`、`WQ_GA_RUN_NAME`、`WQ_GA_EXTRA_ARGS` 設定，輸出附加到 `logs/ga/ga.log`。GA 不經過 Claude，也不受守門員限制（守門員不放行 `ga-run`）；它和研究員透過 simulate 鎖輪流使用同一個 BRAIN 帳號。設定步驟見 `deploy/vm/README.md` 的「Genetic algorithm」。
 
 ## 下一步
 
 已完成：
 
 - VM 無人值守 runner（`deploy/vm/run_research_round.sh`）
+- 模板基因演算法（`python -m app ga-run`，VM 上用 `deploy/vm/run_ga.sh` 常駐）
 - parent-vs-child metric attribution（`python -m app attribute`，並自動寫入 `experiment_decisions.jsonl`）
 - validation check runner（`python -m app validate-candidate --refresh`，含 self-correlation 快取）
 - BRAIN 真實相關性（`python -m app fetch-correlations`）
@@ -557,7 +579,7 @@ C:\Users\USER\anaconda3\python.exe -m app select-alphas --finalize-run --clear-c
 接下來可以加：
 
 - operator-aware alpha designer（送 simulate 前依 `config/fields.json` 驗證 field/operator）
-- template governor
+- template governor（GA 目前只用人工提供的模板）
 
 研究員 layer 的設計規格先放在：
 

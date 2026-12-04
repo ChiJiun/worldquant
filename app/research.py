@@ -62,7 +62,9 @@ FAILED_FIELDS = PASSED_FIELDS + ["dominant_bottleneck", "error_type", "error"]
 # ``source`` column of passed/failed_alphas.csv and ``experiment_decisions.jsonl``: where the metrics came from.
 SOURCE_LIVE = "live"
 SOURCE_MOCK = "mock"
-SOURCES = (SOURCE_LIVE, SOURCE_MOCK)
+# Real BRAIN results found by the genetic algorithm (``ga-run``); selection treats them like ``live``.
+SOURCE_GA = "ga"
+SOURCES = (SOURCE_LIVE, SOURCE_MOCK, SOURCE_GA)
 
 
 def initialize_research_dir(path: Path) -> None:
@@ -844,6 +846,20 @@ def _is_better_candidate(candidate: Dict[str, Any], current_best: Any) -> bool:
     candidate_fitness = _fitness_from_candidate(candidate)
     best_fitness = _fitness_from_candidate(current_best)
     return candidate_fitness is not None and (best_fitness is None or candidate_fitness > best_fitness)
+
+
+def passes_alpha_gate(metrics: Dict[str, Any]) -> bool:
+    """The pass-alpha gate of ``_decision_from_result`` on metrics alone: no failed BRAIN check and
+    either Fitness >= 1.0 with Sharpe >= 1.25, or Fitness > 1.2 with Turnover < 40%. ``ga-run`` uses it
+    to decide which of its results go to ``passed_alphas.csv``; a test keeps the two in step."""
+    if _checks_failed(metrics) > 0:
+        return False
+    fitness = _float(metrics.get("fitness"))
+    sharpe = _float(metrics.get("sharpe"))
+    turnover = _turnover_percent(metrics.get("turnover"))
+    if fitness is not None and fitness >= 1.0 and sharpe is not None and sharpe >= 1.25:
+        return True
+    return fitness is not None and turnover is not None and fitness > 1.2 and turnover < 40
 
 
 def _is_pass_alpha_candidate(candidate: Any) -> bool:

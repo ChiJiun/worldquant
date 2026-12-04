@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 import json
 import shutil
 import time
 
 from app.api import BrainClient, MockBrainClient
 from app.config import Settings
-from app.models import AlphaCandidate, SimulationMetrics, utc_now_iso
+from app.models import AlphaCandidate, SimulationHandle, SimulationMetrics, utc_now_iso
 from app.research import SOURCE_LIVE, SOURCE_MOCK, record_research_artifacts
+from app.sim_lock import simulation_lock
 
 
 TERMINAL_SUCCESS = {"complete", "completed", "done"}
@@ -125,8 +126,7 @@ class SimulateRunner:
         return SOURCE_MOCK if isinstance(self.client, MockBrainClient) else SOURCE_LIVE
 
     def _run_one(self, candidate: AlphaCandidate) -> Dict[str, Any]:
-        handle = self.client.simulate(candidate)
-        terminal = self._wait_for_completion(handle.simulation_id)
+        handle, terminal = self.submit_and_wait(candidate)
         result_id = str(terminal.get("alpha") or terminal.get("alpha_id") or handle.simulation_id)
         metrics = self.client.fetch_result(result_id)
         return {
@@ -140,6 +140,13 @@ class SimulateRunner:
             "metrics": metrics.as_dict(),
             "metadata": candidate.metadata,
         }
+
+    def submit_and_wait(self, candidate: AlphaCandidate) -> Tuple[SimulationHandle, Dict[str, Any]]:
+        """Submit one simulation and poll it to a terminal status, holding the cross-process lock
+        (``app.sim_lock``) so ``simulate`` and ``ga-run`` never have two simulations in flight."""
+        with simulation_lock(self.settings.log_dir):
+            handle = self.client.simulate(candidate)
+            return handle, self._wait_for_completion(handle.simulation_id)
 
     def _wait_for_completion(self, simulation_id: str) -> Dict[str, Any]:
         last_payload: Dict[str, Any] = {}

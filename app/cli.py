@@ -10,6 +10,7 @@ import requests
 from app.api import RateLimiter, build_client
 from app.attribution import build_attribution
 from app.brief import DEFAULT_RECENT, DEFAULT_TOP, MAX_LIMIT, build_research_brief
+from app.ga import GaParams, GaRunner
 from app.config import Settings
 from app.correlations import fetch_correlations
 from app.logging_utils import configure_logging
@@ -110,6 +111,26 @@ def make_parser() -> argparse.ArgumentParser:
     )
     brief.add_argument("--top", type=int, default=DEFAULT_TOP, help=f"Families listed in top_families / saturated_families, 1-{MAX_LIMIT} (default {DEFAULT_TOP})")
     brief.add_argument("--recent", type=int, default=DEFAULT_RECENT, help=f"Latest decisions and lessons listed, newest first, 1-{MAX_LIMIT} (default {DEFAULT_RECENT})")
+
+    ga = subparsers.add_parser(
+        "ga-run",
+        help="Run or resume a template genetic algorithm that simulates one alpha at a time (live BRAIN API)",
+    )
+    ga.add_argument("--run-name", required=True, help="Run directory under research/ga/ (letters, digits, '_' and '-')")
+    ga.add_argument("--template", help="Template JSON with 'template' and 'gene_pool' (needed to start a run unless --forever continues from an earlier one; ignored when resuming)")
+    ga.add_argument("--population", type=int, default=GaParams.population, help=f"Children per generation (default {GaParams.population})")
+    ga.add_argument("--parents", type=int, default=GaParams.parents, help=f"Best children that breed the next generation (default {GaParams.parents})")
+    ga.add_argument("--generations", type=int, default=GaParams.generations, help=f"Generations per run (default {GaParams.generations})")
+    ga.add_argument("--mutation-rate", type=float, default=GaParams.mutation_rate, help=f"Chance to re-draw each slot of a child (default {GaParams.mutation_rate})")
+    ga.add_argument("--patience", type=int, default=GaParams.patience, help=f"Generations without a better mean score before the run ends (default {GaParams.patience})")
+    ga.add_argument("--seed", type=int, default=GaParams.seed, help="Random seed of a new run (--forever runs after the first continue from the seed of the run before)")
+    ga.add_argument("--max-simulations", type=int, help="Pause after this many new simulations (default: no limit)")
+    ga.add_argument("--forever", action="store_true", help="When a run finishes or stops early, start <run-name>-2, -3 ... (with --template, else the template of the run that ended); a resumed loop picks up its newest run")
+    ga.add_argument(
+        "--allow-mock",
+        action="store_true",
+        help="Allow the mock client (dry-run smoke test); results are tagged source=mock",
+    )
 
     subparsers.add_parser("settings", help="Print non-secret effective settings")
 
@@ -268,6 +289,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "research-brief":
         try:
             report = build_research_brief(settings.research_dir, top=args.top, recent=args.recent)
+        except CLI_ERRORS as exc:
+            return _report_error(exc)
+        print(render_metrics_payload(report))
+        return 0
+
+    if args.command == "ga-run":
+        if _is_mock_client(settings) and not args.allow_mock:
+            parser.error(
+                "ga-run needs a live BRAIN client: under WQ_DRY_RUN=true / WQ_CLIENT_MODE=mock it would only breed on "
+                "synthetic scores; set WQ_DRY_RUN=false and WQ_CLIENT_MODE=requests, or pass --allow-mock for a smoke run "
+                "against a temporary WQ_RESEARCH_DIR"
+            )
+        if args.max_simulations is not None and args.max_simulations < 1:
+            parser.error("--max-simulations must be at least 1")
+        params = GaParams(
+            population=args.population,
+            parents=args.parents,
+            generations=args.generations,
+            mutation_rate=args.mutation_rate,
+            patience=args.patience,
+            seed=args.seed,
+        )
+        try:
+            report = GaRunner(settings, client).run(
+                args.run_name,
+                Path(args.template) if args.template else None,
+                params,
+                max_simulations=args.max_simulations,
+                forever=args.forever,
+            )
         except CLI_ERRORS as exc:
             return _report_error(exc)
         print(render_metrics_payload(report))
