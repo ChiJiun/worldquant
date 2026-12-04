@@ -4,13 +4,15 @@ import csv
 import itertools
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from app.api import MockBrainClient
+from app.api import MockBrainClient, RateLimiter, RequestsBrainClient
 from app.brief import build_research_brief
 from app.cli import main
-from app.ga import GaParams, GaRunner, load_template, score_of
+from app.ga import POLL_TIMEOUT_PAUSE_SECONDS, THROTTLED_SUBMIT, GaParams, GaRunner, load_template, score_of
+from app.models import AlphaCandidate
 from app.research import _decision_from_result, passes_alpha_gate
 from app.sim_lock import LOCK_NAME, fcntl
 
@@ -225,6 +227,52 @@ def test_consecutive_errors_write_the_stop_file(settings, tmp_path):
         GaRunner(settings, client, max_consecutive_errors=3).run("x", _template(tmp_path), SMALL)
 
     assert "3 consecutive simulation errors" in (settings.research_dir / "ga" / "STOP").read_text(encoding="utf-8")
+    rows = _rows(settings.research_dir / "ga" / "x")
+    assert len(rows) == 3 and all(row["error_type"] == "RuntimeError" for row in rows)
+
+
+def test_same_expression_under_other_settings_is_simulated_again(settings, tmp_path):
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    GaRunner(settings, CountingClient()).run("a", _template(first, {**TEMPLATE, "settings": {"decay": 0}}), SMALL)
+    client = CountingClient()
+
+    report = GaRunner(settings, client).run("b", _template(second, {**TEMPLATE, "settings": {"decay": 20, "universe": "TOP500"}}), SMALL)
+
+    assert report["runs"][0]["status"] != "exhausted"
+    assert client.submitted and not any(row["reused"] for row in _rows(settings.research_dir / "ga" / "b"))
+
+    # Same effective settings as run b (now from .env instead of the template): nothing b simulated is sent again.
+    settings.decay = 20
+    settings.universe = "TOP500"
+    again = CountingClient()
+    GaRunner(settings, again).run("c", _template(tmp_path, TEMPLATE), SMALL)
+    assert not set(again.submitted) & set(client.submitted)
+
+
+def test_a_poll_timeout_waits_before_the_next_submit(settings, tmp_path):
+    class PollTimesOut(CountingClient):
+        def poll(self, simulation_id):
+            raise TimeoutError("Simulation timed out after 1 polls")
+
+    sleeps = []
+
+    GaRunner(settings, PollTimesOut(), sleep=sleeps.append).run("w", _template(tmp_path), SMALL, max_simulations=2)
+
+    assert sleeps == [POLL_TIMEOUT_PAUSE_SECONDS, POLL_TIMEOUT_PAUSE_SECONDS]
+
+
+def test_the_requests_client_429_message_is_what_the_backoff_looks_for(settings):
+    client = RequestsBrainClient(settings, RateLimiter(0.0))
+    client.logged_in = True
+    client.session.post = Mock(return_value=Mock(status_code=429, text="SIMULATION_LIMIT_EXCEEDED", content=b""))
+
+    with pytest.raises(RuntimeError) as raised:
+        client.simulate(AlphaCandidate(candidate_id="c", family="f", expression="rank(close)"))
+
+    assert str(raised.value).startswith(THROTTLED_SUBMIT)
 
 
 def test_early_stop_needs_patience_generations_without_a_better_mean():
@@ -281,6 +329,15 @@ def test_research_brief_summarizes_ga_runs(settings, tmp_path):
     assert run["run"] == "r1" and run["simulations"] > 0 and len(run["best"]) == 3
     scores = [item["score"] for item in run["best"]]
     assert scores == sorted(scores, reverse=True)
+
+
+def test_research_brief_marks_an_unreadable_state_file(settings, tmp_path):
+    GaRunner(settings, CountingClient()).run("r1", _template(tmp_path), SMALL, max_simulations=2)
+    (settings.research_dir / "ga" / "r1" / "state.json").write_text("{not json", encoding="utf-8")
+
+    brief = build_research_brief(settings.research_dir)
+
+    assert brief["ga"]["runs"][0]["status"] == "unreadable"
 
 
 def test_research_brief_without_ga(tmp_path):

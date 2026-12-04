@@ -104,7 +104,7 @@ Set these in `~/.config/wq-runner/env` or in the environment of the cron line.
 | `WQ_RUNNER_MODEL` | empty | Passed as `--model`; empty uses the Claude Code default |
 | `WQ_RUNNER_TIMEOUT` | `45m` | Wall-clock limit for one `claude` run (`timeout` syntax); `SIGKILL` follows 30 seconds after `SIGTERM` |
 | `WQ_RUNNER_MAX_TURNS` | `80` | Passed as `--max-turns` |
-| `WQ_RUNNER_BASH_TIMEOUT_MS` | `900000` | Exported as `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, so a `simulate` that polls for ten minutes is not cut off at the Bash tool's two-minute default |
+| `WQ_RUNNER_BASH_TIMEOUT_MS` | `1800000` | Exported as `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, so a `simulate` is not cut off at the Bash tool's two-minute default. It must cover two simulations: with the genetic algorithm running, `simulate` may first wait for the GA's simulation to finish (up to `WQ_MAX_POLL_ATTEMPTS` x `WQ_POLL_INTERVAL_SECONDS`, ten minutes by default) and then poll its own for as long; a `simulate` killed while polling leaves a BRAIN simulation that the recorder never sees |
 | `WQ_RUNNER_MAX_FAILURES` | `3` | Consecutive failures before the runner writes `STOP` |
 | `WQ_RUNNER_MAX_UNAVAILABLE_HOURS` | `192` | Hours Claude may keep failing before any tool call before the runner writes `STOP` (see "Claude unavailable"); the default outlasts a weekly usage limit |
 | `WQ_RUNNER_KEEP_LOGS` | `200` | Number of round (and self-test) file sets kept |
@@ -136,17 +136,19 @@ A usage limit hit in the middle of a round, after tool calls, is an ordinary fai
 
 ## Genetic algorithm
 
-`deploy/vm/run_ga.sh` keeps `python -m app ga-run --forever` running next to the hourly rounds, so BRAIN keeps simulating without spending Claude usage. It does not start Claude and the tool guard does not apply to it (the guard refuses `ga-run`). It runs the same preflight as the round runner (exit code 3 unless `python -m app settings` shows a live, credentialed setup) and then runs `ga-run` in the foreground until it ends, appending all output to `logs/ga/ga.log`. Each simulation (submit and poll) holds `logs/brain_simulate.lock`, the same lock the researcher's `simulate` takes, so the two never have a simulation in flight together: a round's `simulate` waits for the GA's current simulation to finish, and the other way round.
+`deploy/vm/run_ga.sh` keeps `python -m app ga-run --forever` running next to the hourly rounds, so BRAIN keeps simulating without spending Claude usage. It does not start Claude and the tool guard does not apply to it (the guard refuses `ga-run`). It runs the same preflight as the round runner (exit code 3 unless `python -m app settings` shows a live, credentialed setup) and then runs `ga-run` in the foreground until it ends, appending all output to `logs/ga/ga.log`. Each simulation (submit and poll) holds `logs/brain_simulate.lock`, the same lock the researcher's `simulate` takes, so the two never have a simulation in flight together: a round's `simulate` waits for the GA's current simulation to finish, and the other way round (hence the `WQ_RUNNER_BASH_TIMEOUT_MS` default of 30 minutes). When a poll times out the lock is released while BRAIN may still be running that simulation; `ga-run` then waits ten minutes before its next submit.
 
 Setup:
 
 1. Put a template at `research/ga/templates/default.json` (not in git; see `config/ga_template.example.json` and the `ga-run` part of the main README for the format).
 2. Run `WQ_GA_EXTRA_ARGS=--max-simulations=1 deploy/vm/run_ga.sh` once in a terminal: it simulates one child, pauses, and exits 0. Read `logs/ga/ga.log` and `research/ga/ga/results.jsonl`.
-3. Schedule it. `flock -n` keeps it to one process; a run that ended or died (reboot, crash) comes back on the next tick and resumes where it stopped:
+3. Schedule it. The script takes `logs/ga/run_ga.lock` itself (a second copy, by cron or by hand, logs a `skip:` line and exits 0), so at most one `ga-run` works on the runs; a run that ended or died (reboot, crash) comes back on the next tick and resumes where it stopped:
 
    ```cron
    */10 * * * * flock -n /tmp/wq-ga.lock $HOME/worldquant/deploy/vm/run_ga.sh >/dev/null 2>&1
    ```
+
+   The `flock -n` on the cron line only keeps `ga.log` free of a `skip:` line every ten minutes while `ga-run` keeps running.
 
 | Task | Command |
 | --- | --- |
@@ -156,7 +158,7 @@ Setup:
 | Progress | `.venv/bin/python -m app research-brief`, field `ga` |
 | Update the code | pause it as well as the rounds before `git pull` |
 
-`ga-run` writes `research/ga/STOP` itself after 10 consecutive simulation errors (an expired BRAIN login, for example) and exits 1; later ticks log a `paused` run and exit 0 until the file is deleted. A run whose search space is used up (`exhausted`) also ends the loop: later ticks start `ga-run`, find nothing to do and exit 0. Start a new template under a new `WQ_GA_RUN_NAME` then. `logs/ga/ga.log` is not rotated.
+`ga-run` writes `research/ga/STOP` itself after 10 consecutive simulation errors (wrong BRAIN credentials, or a template whose expressions BRAIN rejects; an expired session is renewed by the client and is not an error) and exits 1; later ticks log a `paused` run and exit 0 until the file is deleted. A run whose search space is used up (`exhausted`) also ends the loop: later ticks start `ga-run`, find nothing to do and exit 0. Start a new template under a new `WQ_GA_RUN_NAME` then. `logs/ga/ga.log` is not rotated.
 
 Settings, in `~/.config/wq-runner/env` or the cron line:
 
@@ -169,4 +171,4 @@ Settings, in `~/.config/wq-runner/env` or the cron line:
 | `WQ_RUNNER_PYTHON` | `.venv/bin/python` | Interpreter (shared with the round runner) |
 | `WQ_RUNNER_ENV_FILE` | `~/.config/wq-runner/env` | The optional settings file |
 
-Exit codes: `0` when `ga-run` ended (paused, used up its search space), `2` when `python -m app settings` failed or the log directory cannot be created, `3` when the preflight refused, otherwise `ga-run`'s own code (`1` on an error, `2` on a bad option).
+Exit codes: `0` when `ga-run` ended (paused, used up its search space) or another `run_ga.sh` holds the lock, `2` when `python -m app settings` failed or the log directory cannot be created, `3` when the preflight refused, otherwise `ga-run`'s own code (`1` on an error, `2` on a bad option).

@@ -94,6 +94,20 @@ def test_preflight_refuses_a_setup_that_is_not_live(sandbox, missing):
     assert f"does not show {missing}" in (tmp_path / "logs" / "ga.log").read_text(encoding="utf-8")
 
 
+def test_a_second_launcher_skips_while_one_holds_the_lock(sandbox):
+    import fcntl
+
+    tmp_path, run, calls = sandbox
+    (tmp_path / "logs").mkdir()
+    with open(tmp_path / "logs" / "run_ga.lock", "a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        result = run()
+
+    assert result.returncode == 0
+    assert calls() == []
+    assert "skip: another run_ga.sh" in (tmp_path / "logs" / "ga.log").read_text(encoding="utf-8")
+
+
 def test_ga_run_exit_code_is_passed_through(sandbox):
     _tmp_path, run, _calls = sandbox
 

@@ -6,7 +6,8 @@
 # simulates one alpha at a time and shares the BRAIN simulation lock with the researcher's
 # `simulate`. Setup and operation: deploy/vm/README.md ("Genetic algorithm").
 #
-# Exit codes: 0 ga-run ended (paused, finished, used up the search space), 2 bad setup, 3 refused by
+# Exit codes: 0 ga-run ended (paused, finished, used up the search space) or another run_ga.sh is
+# already running, 2 bad setup, 3 refused by
 # the preflight (not a live, credentialed setup), otherwise ga-run's own exit code (1 on an error,
 # for example after it wrote research/ga/STOP because of repeated simulation errors).
 set -uo pipefail
@@ -36,6 +37,15 @@ LOG="$LOG_DIR/ga.log"
 log() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"
 }
+
+# One launcher at a time, also when someone starts it by hand while cron runs it: two ga-run
+# processes on the same run would breed and simulate the same children. ga-run inherits fd 9, so
+# the lock lasts as long as it runs.
+exec 9>>"$LOG_DIR/run_ga.lock" || exit 2
+if ! flock -n 9; then
+  log "skip: another run_ga.sh holds $LOG_DIR/run_ga.lock"
+  exit 0
+fi
 
 # Preflight: only a live, credentialed setup may run (same check as run_research_round.sh).
 if ! settings="$("$PYTHON" -m app settings 2>&1)"; then
