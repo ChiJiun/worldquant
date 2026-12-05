@@ -12,7 +12,7 @@ Two layers. The first one is the one that counts.
 
 | Tool | Let through |
 | --- | --- |
-| Bash | Exactly `<python> -m app <subcommand> ...` on one line, run from the repository root, made only of letters, digits, spaces and `_ . , : = @ % + / -`. No quotes, pipes, `;`, `&&`, redirection, variables, `cd`, `cat`, `ls` or any other command. Subcommands: `settings`, `login-check`, `research`, `research-brief`, `init-research`, `simulate`, `result`, `attribute`, `validate-candidate`, `fetch-correlations`, `select-alphas`. Not `record-passed-alpha`, not `init-data`. |
+| Bash | Exactly `<python> -m app <subcommand> ...` on one line, run from the repository root, made only of letters, digits, spaces and `_ . , : = @ % + / -`. No quotes, pipes, `;`, `&&`, redirection, variables, `cd`, `cat`, `ls` or any other command. Subcommands: `settings`, `login-check`, `research`, `research-brief`, `init-research`, `simulate`, `result`, `attribute`, `validate-candidate`, `fetch-correlations`, `select-alphas`. Not `record-passed-alpha`, not `init-data`, not `ga-run`. |
 | Bash, options | Each subcommand has a fixed list of options (`SUBCOMMAND_OPTIONS`). Every option must be spelled out in full (argparse would otherwise accept `--lim` for `--limit`) and may appear once (argparse keeps the last of repeated options); only `fetch-correlations --alpha-id` may repeat. Option values and positional arguments must be plain ids, numbers or words: no `/`, no `..`, no leading `-`. Not offered: `--help`, `simulate --input`, `--expression`, `--family`, `--candidate-id`, `--allow-mock`, and `fetch-correlations --allow-mock`. |
 | Bash, `simulate` | Additionally needs `--limit 1`, so one call sends one candidate from `data/candidates.jsonl`, and is let through once per round (the first call creates a marker file atomically; later calls are blocked). |
 | Bash, `fetch-correlations` | Additionally needs `--limit N` with N from 1 to 20 (`FETCH_CORRELATIONS_MAX_LIMIT`). Without it the command calls BRAIN once per uncached passed alpha (twice with `--kind both`); `--limit` caps the number of calls in one run, failed calls included. It is not limited to once per round. |
@@ -104,7 +104,7 @@ Set these in `~/.config/wq-runner/env` or in the environment of the cron line.
 | `WQ_RUNNER_MODEL` | empty | Passed as `--model`; empty uses the Claude Code default |
 | `WQ_RUNNER_TIMEOUT` | `45m` | Wall-clock limit for one `claude` run (`timeout` syntax); `SIGKILL` follows 30 seconds after `SIGTERM` |
 | `WQ_RUNNER_MAX_TURNS` | `80` | Passed as `--max-turns` |
-| `WQ_RUNNER_BASH_TIMEOUT_MS` | `900000` | Exported as `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, so a `simulate` that polls for ten minutes is not cut off at the Bash tool's two-minute default |
+| `WQ_RUNNER_BASH_TIMEOUT_MS` | `1800000` | Exported as `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, so a `simulate` is not cut off at the Bash tool's two-minute default. It must cover two simulations: with the genetic algorithm running, `simulate` may first wait for the GA's simulation to finish (up to `WQ_MAX_POLL_ATTEMPTS` x `WQ_POLL_INTERVAL_SECONDS`, ten minutes by default) and then poll its own for as long; a `simulate` killed while polling leaves a BRAIN simulation that the recorder never sees |
 | `WQ_RUNNER_MAX_FAILURES` | `3` | Consecutive failures before the runner writes `STOP` |
 | `WQ_RUNNER_MAX_UNAVAILABLE_HOURS` | `192` | Hours Claude may keep failing before any tool call before the runner writes `STOP` (see "Claude unavailable"); the default outlasts a weekly usage limit |
 | `WQ_RUNNER_KEEP_LOGS` | `200` | Number of round (and self-test) file sets kept |
@@ -133,3 +133,42 @@ A round also counts as a failure when `claude` exits 0 but its JSON result has `
 When `claude` (in the self-test or a round) fails (a non-zero exit code, or exit 0 with an error JSON result) without a single guard call and with no JSON or at most one turn, Claude never got to work: typically the plan's usage limit is reached, the login expired or the network is down. An exit code from `timeout` itself (124 or 137 when it killed `claude`, 125 to 127 when it failed or could not start it) is not counted here even without a guard call: a usage limit fails fast, so a hang or a broken setup is an ordinary failure, and it leaves `claude_unavailable_since` as it is. Nothing ran, so the runner logs an `unavailable:` line, leaves `consecutive_failures` alone and does not write `STOP`; the next scheduled run simply tries again, so rounds resume by themselves once the usage limit resets. Missed hours are not made up: each round starts from the latest research memory, so a pause only means fewer rounds. The time of the first such failure is kept in `claude_unavailable_since`; a passed self-test, a round that ends after at least one guard call (successful or not), and every write of `STOP` and every run skipped because `STOP` exists delete it, so deleting `STOP` restarts the clock. If it is older than `WQ_RUNNER_MAX_UNAVAILABLE_HOURS`, the runner writes `STOP`, because by then the cause is probably not a usage limit; delete `STOP` after fixing it. A file that does not hold a plain epoch second (empty, not a number, or starting with 0) restarts the clock. The runner does not read Claude's error message, so a usage limit and a logged-out Claude look the same here; `runner.log` and the round's `.json` / `.json.err` show which it was. A self-test that fails with more than one turn and no guard call is not "unavailable": the hook did not run, and the runner writes `STOP` and exits 4 as above.
 
 A usage limit hit in the middle of a round, after tool calls, is an ordinary failure. Normally the first round after the limit resets succeeds and clears the count; but if one round needs more than a whole usage window, every round fails midway and the loop stops after `WQ_RUNNER_MAX_FAILURES` of them; lower `WQ_RUNNER_MAX_TURNS` or pick a cheaper `WQ_RUNNER_MODEL` then. If the Claude account has usage credits (extra usage) turned on, reaching a limit does not stop requests: rounds keep running and are billed, and the runner never sees Claude as unavailable.
+
+## Genetic algorithm
+
+`deploy/vm/run_ga.sh` keeps `python -m app ga-run --forever` running next to the hourly rounds, so BRAIN keeps simulating without spending Claude usage. It does not start Claude and the tool guard does not apply to it (the guard refuses `ga-run`). It runs the same preflight as the round runner (exit code 3 unless `python -m app settings` shows a live, credentialed setup) and then runs `ga-run` in the foreground until it ends, appending all output to `logs/ga/ga.log`. Each simulation (submit and poll) holds `logs/brain_simulate.lock`, the same lock the researcher's `simulate` takes, so the two never have a simulation in flight together: a round's `simulate` waits for the GA's current simulation to finish, and the other way round (hence the `WQ_RUNNER_BASH_TIMEOUT_MS` default of 30 minutes). The exception is a connection or system failure after BRAIN accepted the simulation (a poll timeout or an HTTP error while polling): the lock is released while BRAIN may still be running it, so `ga-run` waits ten minutes before its next submit, but a round's `simulate` may go ahead in that time. Only one `ga-run` works on `research/ga` at a time (`research/ga/.lock`); a second one, for example started by hand, prints an `error:` line and exits 1.
+
+Setup:
+
+1. Put a template at `research/ga/templates/default.json` (not in git; see `config/ga_template.example.json` and the `ga-run` part of the main README for the format).
+2. Run `WQ_GA_EXTRA_ARGS=--max-simulations=1 deploy/vm/run_ga.sh` once in a terminal: it simulates one child, pauses, and exits 0. Read `logs/ga/ga.log` and `research/ga/ga/results.jsonl`.
+3. Schedule it. The script takes `logs/ga/run_ga.lock` itself (a second copy, by cron or by hand, logs a `skip:` line and exits 0), so at most one `ga-run` works on the runs; a run that ended or died (reboot, crash) comes back on the next tick and resumes where it stopped:
+
+   ```cron
+   */10 * * * * flock -n /tmp/wq-ga.lock $HOME/worldquant/deploy/vm/run_ga.sh >/dev/null 2>&1
+   ```
+
+   The `flock -n` on the cron line only keeps `ga.log` free of a `skip:` line every ten minutes while `ga-run` keeps running.
+
+| Task | Command |
+| --- | --- |
+| Pause | `touch ~/worldquant/research/ga/STOP` (takes effect before the next submit) |
+| Resume | `rm ~/worldquant/research/ga/STOP` |
+| What happened | `tail -n 30 ~/worldquant/logs/ga/ga.log` |
+| Progress | `.venv/bin/python -m app research-brief`, field `ga` |
+| Update the code | pause it as well as the rounds before `git pull` |
+
+`ga-run` writes `research/ga/STOP` itself after 10 consecutive simulation errors (wrong BRAIN credentials, a network or BRAIN outage, or a template or settings BRAIN refuses for every expression; an expired session is renewed by the client and is not an error) and exits 1; later ticks log a `paused` run and exit 0 until the file is deleted. A simulation BRAIN rejects itself (a 400 or 422 submit, or a poll that ends in `ERROR` / `FAIL` / `FAILED`) is not one of those errors once a child of the current template (its text under the current effective settings; editing only `gene_pool` keeps it the same) has succeeded in some GA run: that combination is sent at most twice and then skipped, so a template with a whole invalid gene value still runs to the end. A run whose search space is used up (`exhausted`: every combination has a result or was rejected twice, provided the search space has at most 200,000 combinations; above that `exhausted` only means breeding stopped finding new ones) also ends the loop: later ticks start `ga-run`, find nothing to do and exit 0. Start a new template under a new `WQ_GA_RUN_NAME` then. `logs/ga/ga.log` is not rotated.
+
+Settings, in `~/.config/wq-runner/env` or the cron line:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WQ_GA_TEMPLATE` | `research/ga/templates/default.json` | Template of a new run; when the file is missing `ga-run` is started without `--template`, which only resumes existing runs |
+| `WQ_GA_RUN_NAME` | `ga` | `--run-name`; runs are `research/ga/<name>`, `<name>-2`, ... |
+| `WQ_GA_EXTRA_ARGS` | empty | Extra `ga-run` options split on spaces, for example `--population 40 --parents 10`; the GA parameters among them (`--population` to `--seed`) only shape new runs |
+| `WQ_GA_LOG_DIR` | `logs/ga` | Where `ga.log` goes |
+| `WQ_RUNNER_PYTHON` | `.venv/bin/python` | Interpreter (shared with the round runner) |
+| `WQ_RUNNER_ENV_FILE` | `~/.config/wq-runner/env` | The optional settings file |
+
+Exit codes: `0` when `ga-run` ended (paused, used up its search space) or another `run_ga.sh` holds the lock, `2` when `python -m app settings` failed or the log directory cannot be created, `3` when the preflight refused, otherwise `ga-run`'s own code (`1` on an error, `2` on a bad option).

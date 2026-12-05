@@ -2,19 +2,22 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import json
 import shutil
 import time
 
-from app.api import BrainClient, MockBrainClient
+from app.api import BrainClient, MockBrainClient, SimulationRejected
 from app.config import Settings
-from app.models import AlphaCandidate, SimulationMetrics, utc_now_iso
+from app.models import AlphaCandidate, SimulationHandle, SimulationMetrics, utc_now_iso
 from app.research import SOURCE_LIVE, SOURCE_MOCK, record_research_artifacts
+from app.sim_lock import simulation_lock
 
 
 TERMINAL_SUCCESS = {"complete", "completed", "done"}
-TERMINAL_FAILURE = {"failed", "error", "cancelled"}
+# BRAIN ended the simulation because of the alpha itself (the zip's and community clients' "ERROR" / "FAIL").
+TERMINAL_REJECTED = {"failed", "fail", "error"}
+TERMINAL_FAILURE = TERMINAL_REJECTED | {"cancelled"}
 
 
 def read_candidates(path: Path) -> List[AlphaCandidate]:
@@ -125,8 +128,7 @@ class SimulateRunner:
         return SOURCE_MOCK if isinstance(self.client, MockBrainClient) else SOURCE_LIVE
 
     def _run_one(self, candidate: AlphaCandidate) -> Dict[str, Any]:
-        handle = self.client.simulate(candidate)
-        terminal = self._wait_for_completion(handle.simulation_id)
+        handle, terminal = self.submit_and_wait(candidate)
         result_id = str(terminal.get("alpha") or terminal.get("alpha_id") or handle.simulation_id)
         metrics = self.client.fetch_result(result_id)
         return {
@@ -141,6 +143,18 @@ class SimulateRunner:
             "metadata": candidate.metadata,
         }
 
+    def submit_and_wait(
+        self, candidate: AlphaCandidate, on_submitted: Optional[Callable[[SimulationHandle], None]] = None
+    ) -> Tuple[SimulationHandle, Dict[str, Any]]:
+        """Submit one simulation and poll it to a terminal status, holding the cross-process lock
+        (``app.sim_lock``) so ``simulate`` and ``ga-run`` never have two simulations in flight.
+        ``on_submitted`` is called once BRAIN has accepted the simulation, before polling."""
+        with simulation_lock(self.settings.log_dir):
+            handle = self.client.simulate(candidate)
+            if on_submitted is not None:
+                on_submitted(handle)
+            return handle, self._wait_for_completion(handle.simulation_id)
+
     def _wait_for_completion(self, simulation_id: str) -> Dict[str, Any]:
         last_payload: Dict[str, Any] = {}
         for _ in range(self.settings.max_poll_attempts):
@@ -150,7 +164,8 @@ class SimulateRunner:
             if status in TERMINAL_SUCCESS:
                 return payload
             if status in TERMINAL_FAILURE:
-                raise RuntimeError(f"Simulation failed with status={status} payload={payload}")
+                error = SimulationRejected if status in TERMINAL_REJECTED else RuntimeError
+                raise error(f"Simulation failed with status={status} payload={payload}")
             time.sleep(self.settings.poll_interval_seconds)
         raise TimeoutError(f"Simulation {simulation_id} timed out after {self.settings.max_poll_attempts} polls. last_payload={last_payload}")
 

@@ -91,6 +91,7 @@ def test_bash_lets_the_research_cli_through(config, repo: Path, command: str) ->
         f"{PY} -m app",
         f"{PY} -m app record-passed-alpha --candidate-id X",
         f"{PY} -m app init-data",
+        f"{PY} -m app ga-run --run-name g --forever",
         f"{PY} -m app --help",
         "",
         "   ",
