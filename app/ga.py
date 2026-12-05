@@ -28,8 +28,9 @@ BRAIN rejecting the simulation itself (``SimulationRejected``: a 400/422 submit,
 polled) counts against that child, which is given up after ``MAX_ERRORS_PER_KEY`` rejections and then
 counts as seen without a score; anything else (login, network, 5xx, poll timeout) counts towards
 ``max_consecutive_errors``, which writes ``research/ga/STOP``. Rejections also count towards that
-limit until one simulation under the current settings has succeeded, so settings BRAIN refuses
-outright still stop the run.
+limit until one simulation of the current template (its text under the current effective settings)
+has succeeded in some GA run, so a broken template or settings BRAIN refuses outright still stop the
+run.
 Only one ``ga-run`` works on ``research/ga`` at a time (``research/ga/.lock``, POSIX only).
 """
 
@@ -161,6 +162,13 @@ def settings_key(simulation_settings: Dict[str, Any]) -> str:
     return hashlib.md5(json.dumps(simulation_settings, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def template_key(template_text: str, simulation_settings: Dict[str, Any]) -> str:
+    """A template's text under its effective settings: rejections stop counting as errors once one
+    child of this key has succeeded, so editing the template text starts the check over."""
+    canonical = json.dumps({"template": template_text, "settings": simulation_settings}, sort_keys=True, ensure_ascii=False)
+    return hashlib.md5(canonical.encode("utf-8")).hexdigest()
+
+
 def dedupe_key(expression: str, simulation_settings: Dict[str, Any]) -> str:
     """What makes two GA children the same simulation: the expression and the effective settings."""
     canonical = json.dumps({"expression": expression, "settings": simulation_settings}, sort_keys=True, ensure_ascii=False)
@@ -251,6 +259,7 @@ class GaRunner:
             return {"run": name, "status": state["status"], "generation": state.get("generation", 0), "simulations": 0}
         effective = self._effective_settings(template)
         self._settings_key = settings_key(effective)
+        self._template_key = template_key(template.text, effective)
 
         def key_of(expression: str) -> str:
             return dedupe_key(expression, effective)
@@ -436,6 +445,7 @@ class GaRunner:
             "result_id": expression_key(expression),
             "dedupe_key": key,
             "settings_key": self._settings_key,
+            "template_key": self._template_key,
             "reused": False,
         }
         in_flight = {"value": False}
@@ -457,7 +467,7 @@ class GaRunner:
                 row["rejected"] = True
             return row
         self._consecutive_errors = 0
-        self._settings_ok = True
+        self._template_ok = True
         # Judge before dropping ``raw``: the failed-check count may come from raw["checks"].
         score = score_of(metrics)
         passed = passes_alpha_gate(metrics)
@@ -483,16 +493,17 @@ class GaRunner:
 
     _consecutive_errors = 0
     _failed_in_flight = False
-    _settings_ok = False
+    _template_ok = False
     _settings_key = ""
+    _template_key = ""
 
     def _after_error(self, row: Dict[str, Any]) -> None:
         """Called once the error row is in results.jsonl: stop after too many errors in a row, and after
         a failure that may have left the simulation running on BRAIN wait before submitting again.
-        A rejection is the child's own fault and does not count once these settings have worked."""
+        A rejection is the child's own fault and does not count once this template has worked."""
         message = f"{row['error_type']}: {row['error']}"
         rejected = bool(row.get("rejected"))
-        if not rejected or not self._settings_ok:
+        if not rejected or not self._template_ok:
             self._consecutive_errors += 1
         LOGGER.warning(
             "ga-run simulation %s (%d/%d consecutive errors): %s",
@@ -589,10 +600,10 @@ class GaRunner:
     def _seen_scores(self) -> Dict[str, Optional[float]]:
         """``dedupe_key`` -> score over every GA run; keys BRAIN rejected ``MAX_ERRORS_PER_KEY`` times
         and never simulated map to ``None``. Also refreshes ``_error_counts`` (rejections per key) and
-        ``_settings_ok`` (a simulation under the current settings has succeeded)."""
+        ``_template_ok`` (a child of the current ``template_key`` has succeeded)."""
         seen: Dict[str, Optional[float]] = {}
         errors: Dict[str, int] = {}
-        self._settings_ok = False
+        self._template_ok = False
         if self.ga_dir.exists():
             for results in sorted(self.ga_dir.glob("*/results.jsonl")):
                 for row in _read_jsonl(results):
@@ -604,8 +615,8 @@ class GaRunner:
                             errors[str(key)] = errors.get(str(key), 0) + 1
                     else:
                         seen[str(key)] = row.get("score")
-                        if row.get("settings_key") == self._settings_key:
-                            self._settings_ok = True
+                        if row.get("template_key") == self._template_key:
+                            self._template_ok = True
         self._error_counts = errors
         for key, count in errors.items():
             if count >= MAX_ERRORS_PER_KEY:

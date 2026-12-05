@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import itertools
 import json
 from pathlib import Path
@@ -325,6 +326,28 @@ def test_settings_brain_rejects_outright_still_stop_the_run(settings, tmp_path):
         GaRunner(settings, client).run("x", _template(tmp_path), SMALL)
 
     assert len(_rows(settings.research_dir / "ga" / "x")) == 10
+
+
+class RejectsTypo(RejectsBadField):
+    def simulate(self, candidate):
+        if "rnak" in candidate.expression:
+            candidate = dataclasses.replace(candidate, expression=candidate.expression.replace("rnak", "badfield"))
+        return super().simulate(candidate)
+
+
+@pytest.mark.parametrize("at_poll", [False, True])
+def test_a_broken_template_stops_even_when_its_settings_worked_before(settings, tmp_path, at_poll):
+    good = tmp_path / "good"
+    good.mkdir()
+    GaRunner(settings, CountingClient()).run("good", _template(good), SMALL, max_simulations=3)
+    broken = {**TEMPLATE, "template": TEMPLATE["template"].replace("rank", "rnak")}
+    client = RejectsTypo(at_poll=at_poll)
+
+    with pytest.raises(RuntimeError, match="ga-run stopped"):
+        GaRunner(settings, client, sleep=lambda _seconds: None).run("broken", _template(tmp_path, broken), SMALL, forever=True)
+
+    rows = _rows(settings.research_dir / "ga" / "broken")
+    assert len(rows) == 10 and all(row.get("rejected") for row in rows)
 
 
 def test_errors_that_are_not_rejections_never_give_an_expression_up(settings, tmp_path):
