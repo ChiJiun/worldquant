@@ -296,6 +296,8 @@ C:\Users\USER\anaconda3\python.exe -m app research-brief --top 20 --recent 5
 - `global_best`、`top_families`：依 live best fitness 排序的前 `--top` 個 family（預設 10），含狀態、前三個 failure mode、best candidate 與最新 lesson；best 是 mock 的 family 排在沒有結果的那一組，並標 `source: mock`。
 - `saturated_families`：有已送出 alpha，或有已通過 alpha 的 BRAIN self-correlation 快取 >= 0.7（與 `select-alphas` 同一門檻）的 family，列前 `--top` 個並給總數 `saturated_family_count`。`submitted_alphas.csv` 沒有 `family` 欄時，先用 alpha id 對 `passed_alphas.csv` 與 family memory 的 live candidates（best 與 recent），對不到再用去掉所有空白的 expression 比對；對到多個 family 時每個都算一次，都對不到就歸在 `submitted`。`passed_alphas.csv` 的 `source=mock` 列與 family memory 的 mock candidate 不算。
 - `stopped_families`：依 `tested_variants` 由多到少最多列 50 個，總數在 `stopped_family_count`。
+- `recent_families`：最近有 live 決策紀錄的 50 個 family，由新到舊，不論狀態：輪數、錯誤數、最後的 decision，以及 fitness 最高那條的 expression（超過 300 字元截斷）與 Sharpe / fitness / turnover。recorder 要連續 5 輪沒改善才把 family 標成 `stopped`，研究員提早放棄的 family 不會出現在 `stopped_families`，靠這份清單避免換個名字重開同一個想法。
+- `research_notes`：`research/notes/` 裡最新 50 個 `.md` 的檔名（依修改時間由新到舊）與總數 `count`。
 - `recent_decisions`、`recent_lessons`：最新 `--recent` 筆（預設 10），兩者都由新到舊；`experiment_decisions.jsonl` 裡不是 JSON 物件的行略過並計入 `decisions_skipped_lines`；`vs_parent` 是 `latest_vs_parent` 的 `verdict`，沒有比較時是它的 `status`（例如 `no_parent_recorded`）。
 - 大小上限：`--top`、`--recent` 只接受 1–100；expression 與 lesson 文字超過 2000 字元會截斷並標 `...[truncated N chars]`。研究員把飽和與 stopped 的 family 當成不再盲目微調的範圍（相當於禁區）。
 - `correlation_cache`：快取狀態（`ok` / `missing` / `corrupt` / `stale_version`）與筆數；不是 `ok` 時飽和判斷只看已送出的 alpha。

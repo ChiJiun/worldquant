@@ -4,7 +4,9 @@
 megabytes of JSON), which is more than a researcher can read every round. ``build_research_brief``
 condenses them, together with the passed / submitted alpha registries and the BRAIN correlation cache,
 into one bounded JSON object: the strongest families, the families that are saturated (already submitted
-or blocked by platform self-correlation), stopped families, the latest decisions and the latest lessons.
+or blocked by platform self-correlation), stopped families, the latest decisions and the latest lessons,
+plus the families tried most recently (whatever their status) and the newest research notes, so a
+researcher can see which ideas were already tried before opening a new family.
 
 The brief only reads; it never writes to ``research/`` and never calls the BRAIN API.
 """
@@ -44,6 +46,11 @@ MAX_TEXT = 2000
 # Family ``load_submitted_alpha_records`` gives a submitted_alphas.csv row without a family column.
 UNKNOWN_SUBMITTED_FAMILY = "submitted"
 METRIC_NAMES = ("sharpe", "fitness", "returns", "drawdown", "turnover")
+# Families tried most recently (newest first) and research notes (newest first) listed in the brief.
+MAX_RECENT_FAMILIES = 50
+MAX_NOTES_LISTED = 50
+# Expressions in ``recent_families`` are cut shorter than MAX_TEXT: the list is for spotting repeats.
+RECENT_FAMILY_TEXT = 300
 
 
 def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: int = DEFAULT_RECENT) -> Dict[str, Any]:
@@ -55,7 +62,8 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
     families = {str(name): family for name, family in families.items() if isinstance(family, dict)}
 
     saturation, cache_status, cached = _saturation_by_family(research_dir, paths.alpha_correlations, families)
-    decisions, skipped_lines = _recent_decisions(paths.experiment_decisions, recent)
+    rows, skipped_lines = _decision_rows(paths.experiment_decisions)
+    decisions = [_compact_decision(row) for row in reversed(rows[-recent:])]
 
     ranked = sorted(families.items(), key=lambda item: _rank_key(item[1]), reverse=True)
     # Most-tested stopped families first: when more than MAX_STOPPED_LISTED are stopped, the ones cut
@@ -84,6 +92,8 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
         "recent_decisions": decisions,
         "decisions_skipped_lines": skipped_lines,
         "recent_lessons": [_compact_lesson(item) for item in reversed(lessons[-recent:]) if isinstance(item, dict)],
+        "recent_families": _recent_families(rows, families),
+        "research_notes": _research_notes(paths.notes_dir),
         "correlation_cache": {
             "status": cache_status,
             "cached_alphas": cached,
@@ -161,8 +171,8 @@ def _compact_lesson(lesson: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _recent_decisions(path: Path, limit: int) -> Tuple[List[Dict[str, Any]], int]:
-    """Last ``limit`` decision rows, newest first, and how many non-blank lines were not JSON objects."""
+def _decision_rows(path: Path) -> Tuple[List[Dict[str, Any]], int]:
+    """Every decision row in file order, and how many non-blank lines were not JSON objects."""
     if not path.exists():
         return [], 0
     rows: List[Dict[str, Any]] = []
@@ -180,7 +190,67 @@ def _recent_decisions(path: Path, limit: int) -> Tuple[List[Dict[str, Any]], int
             skipped += 1
             continue
         rows.append(row)
-    return [_compact_decision(row) for row in reversed(rows[-limit:])], skipped
+    return rows, skipped
+
+
+def _recent_families(rows: List[Dict[str, Any]], families: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The ``MAX_RECENT_FAMILIES`` families with the newest live decision rows, newest first.
+
+    A family the researcher gave up on after two or three rounds keeps a non-``stopped`` status (the
+    recorder stops a family only after five rounds without improvement) and a weak one never reaches
+    ``top_families``, so without this list it vanishes from the brief once it leaves ``recent_decisions``.
+    """
+    summary: Dict[str, Dict[str, Any]] = {}
+    for index, row in enumerate(rows):
+        if row.get("source") == "mock" or not row.get("family"):
+            continue
+        name = str(row["family"])
+        entry = summary.setdefault(name, {"family": name, "rounds": 0, "errors": 0, "best": None, "_best_fitness": None})
+        entry["rounds"] += 1
+        entry["last_recorded_at"] = row.get("recorded_at")
+        entry["last_decision"] = row.get("decision")
+        entry["_order"] = index
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        fitness = _number(metrics.get("fitness"))
+        if fitness is None:
+            if _number(metrics.get("sharpe")) is None:
+                entry["errors"] += 1
+            continue
+        if entry["_best_fitness"] is None or fitness > entry["_best_fitness"]:
+            entry["_best_fitness"] = fitness
+            expression = row.get("expression")
+            if isinstance(expression, str) and len(expression) > RECENT_FAMILY_TEXT:
+                expression = f"{expression[:RECENT_FAMILY_TEXT]}...[truncated {len(expression) - RECENT_FAMILY_TEXT} chars]"
+            entry["best"] = {
+                "candidate_id": row.get("candidate_id"),
+                "expression": expression,
+                "metrics": {name: _number(metrics.get(name)) for name in ("sharpe", "fitness", "turnover")},
+            }
+    newest = sorted(summary.values(), key=lambda entry: entry["_order"], reverse=True)[:MAX_RECENT_FAMILIES]
+    result = []
+    for entry in newest:
+        family = families.get(entry["family"], {})
+        result.append(
+            {
+                "family": entry["family"],
+                "status": family.get("status"),
+                "rounds": entry["rounds"],
+                "errors": entry["errors"],
+                "last_recorded_at": entry.get("last_recorded_at"),
+                "last_decision": entry.get("last_decision"),
+                "best": entry["best"],
+            }
+        )
+    return result
+
+
+def _research_notes(notes_dir: Path) -> Dict[str, Any]:
+    """File names of the newest Markdown notes in ``research/notes/`` (names only, newest first)."""
+    if not notes_dir.is_dir():
+        return {"count": 0, "newest": []}
+    notes = [path for path in notes_dir.glob("*.md") if path.is_file()]
+    notes.sort(key=lambda path: (path.stat().st_mtime, path.name), reverse=True)
+    return {"count": len(notes), "newest": [path.name for path in notes[:MAX_NOTES_LISTED]]}
 
 
 def _compact_decision(row: Dict[str, Any]) -> Dict[str, Any]:

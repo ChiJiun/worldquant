@@ -55,7 +55,7 @@ candidate IO -> simulation submit/poll/result -> metrics parsing -> artifacts
 
 ## Required State Read
 
-Start every round with `python -m app research-brief` (read-only, no API calls). It condenses research memory into one JSON of bounded size: `global_best`, `top_families` (best live fitness first, with status, failure modes, best candidate and latest lesson), `saturated_families` (families with a submitted alpha or a passed alpha whose cached BRAIN self-correlation is at or above 0.7; do not spend a round tuning these unless the change targets decorrelation), `stopped_families` (most-tested first), `recent_decisions` and `recent_lessons` (both newest first), and `ga` (the newest template genetic algorithm runs under `research/ga/`, which simulate on their own outside this workflow; their passed alphas are in `passed_alphas.csv` with `source=ga` and family `ga:<run>`, but not in `family_memory.json`, so `validate-candidate` cannot find them; this workflow never runs `ga-run`). Treat saturated and stopped families as off limits for blind tuning. `--top` and `--recent` (default 10, at most 100) widen the lists; expressions and lesson texts longer than 2000 characters are cut and marked `...[truncated N chars]`. `family_memory.json` and `experiment_decisions.jsonl` are megabytes once research has run for a while, so do not read them whole; open them only to look up a specific family or candidate the brief points to.
+Start every round with `python -m app research-brief` (read-only, no API calls). It condenses research memory into one JSON of bounded size: `global_best`, `top_families` (best live fitness first, with status, failure modes, best candidate and latest lesson), `saturated_families` (families with a submitted alpha or a passed alpha whose cached BRAIN self-correlation is at or above 0.7; do not spend a round tuning these unless the change targets decorrelation), `stopped_families` (most-tested first), `recent_decisions` and `recent_lessons` (both newest first), `recent_families` (the 50 families with the newest live decisions, newest first, whatever their status: rounds, errors, last decision and the best expression with its Sharpe / fitness / turnover; a family the researcher gave up on early is not `stopped` in memory, because the recorder stops a family only after five rounds without improvement, so this list is where earlier weak ideas show up), `research_notes` (the newest 50 file names in `research/notes/`), and `ga` (the newest template genetic algorithm runs under `research/ga/`, which simulate on their own outside this workflow; their passed alphas are in `passed_alphas.csv` with `source=ga` and family `ga:<run>`, but not in `family_memory.json`, so `validate-candidate` cannot find them; this workflow never runs `ga-run`). Treat saturated and stopped families as off limits for blind tuning. `--top` and `--recent` (default 10, at most 100) widen the lists; expressions and lesson texts longer than 2000 characters are cut and marked `...[truncated N chars]`. `family_memory.json` and `experiment_decisions.jsonl` are megabytes once research has run for a while, so do not read them whole; open them only to look up a specific family or candidate the brief points to.
 
 Also read every round (small files):
 
@@ -83,7 +83,7 @@ Perform one loop at a time. The overall workflow stops only when a pass-worthy c
 
 ## One-Round Workflow
 
-1. **Diagnose current state.** Identify the global best, each family best, recent failures and stopped families. If any candidate has `Fitness > 1.2` and `Turnover < 40`, prioritize validation over more tuning. Once a family has a pass-worthy candidate, stay in `pass_alpha_improvement_loop` until validation blocks clear or the family is stopped.
+1. **Diagnose current state.** Identify the global best, each family best, recent failures and stopped families. If any candidate has `Fitness > 1.2` and `Turnover < 40`, prioritize validation over more tuning. Once a family has a pass-worthy candidate, stay in `pass_alpha_improvement_loop` until validation blocks clear or the family is stopped. Before opening a new family (`changed_dimension` `new_family_root`), compare the idea with `recent_families` and the `research_notes` file names. Do not reopen an idea that already came back weak under a new family name: continue that family with a substantively different change (keeping its family name and a parent), or pick a different idea.
 
 2. **Choose exactly one mode** (definitions in `docs/research-policy.md`): `literature_scout`, `hypothesis_builder`, `alpha_designer`, `result_reflector`, `template_governor`.
 
@@ -119,7 +119,7 @@ Perform one loop at a time. The overall workflow stops only when a pass-worthy c
    - `python -m app attribute --candidate-id <id>` gives child-vs-parent, family-best and global-best deltas with a `verdict` and `next_action_hint`. The recorder already stored the same block as `latest_vs_parent` in `research/logs/experiment_decisions.jsonl`. A verdict of `incomparable` means the parent has no metrics at all (an error row), not that the change had no effect.
    - When platform checks are still PENDING, `python -m app validate-candidate --candidate-id <id> --refresh` re-fetches the alpha and its self-correlation (live client only). Pass `--result-id <alpha id>` to `attribute` or `validate-candidate` when the same `candidate_id` was reused across families; both reports carry a `warning` when that happened and no `--result-id` was given. `attribute --result-id <alpha id>` or `validate-candidate --result-id <alpha id>` alone looks the alpha up across every family instead of only the global best.
 
-7. **Reflect** with the taxonomy in `docs/research-policy.md` and decide exactly one next action: `test_formula`, `validate_checks`, `stop_family` or `promote_template`.
+7. **Reflect** with the taxonomy in `docs/research-policy.md` and decide exactly one next action: `test_formula`, `validate_checks`, `stop_family` or `promote_template`. When the action is `stop_family`, write `research/notes/<family>_stop.md` with the best expression tried, its metrics and why the family stopped, so later rounds see it in `research_notes`.
 
 8. **Before recommending submission, run the selection gate:**
    - `python -m app fetch-correlations` (live) to cache BRAIN self-correlation for the passed alphas; re-run with `--refresh` after new submissions.
@@ -142,7 +142,7 @@ Do not create a new file or directory for every research step. Fixed paths:
 
 Manually verified alphas that never went through the recorder are added with `python -m app record-passed-alpha ...`, never by editing the CSV.
 
-Do not create ad hoc Markdown reports, extra analysis files, new prompt files or per-round notes unless the user asks. Validation commands print to stdout; use `--write-artifact` only when asked to persist reports.
+Do not create ad hoc Markdown reports, extra analysis files, new prompt files or per-round notes unless the user asks; the `stop_family` note in step 7 is the exception. Validation commands print to stdout; use `--write-artifact` only when asked to persist reports.
 
 ## Memory Discipline
 
