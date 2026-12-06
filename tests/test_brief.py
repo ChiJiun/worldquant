@@ -161,6 +161,8 @@ def test_brief_on_empty_research_dir_reads_only(tmp_path):
     assert brief["family_count"] == 0
     assert brief["top_families"] == []
     assert brief["recent_decisions"] == []
+    assert brief["recent_families"] == []
+    assert brief["research_notes"] == {"count": 0, "newest": []}
     assert brief["correlation_cache"]["status"] == "missing"
     assert not research.exists()
 
@@ -289,3 +291,68 @@ def test_research_brief_cli_reports_corrupt_family_memory(settings, monkeypatch,
 
     assert main(["research-brief"]) == 1
     assert "corrupt" in capsys.readouterr().err
+
+
+def _decision(index, family, fitness=None, *, source="live", expression="rank(close)"):
+    row = {"recorded_at": f"2026-12-0{index // 10 + 1}T00:{index % 10:02d}:00Z", "candidate_id": f"{family}_{index}", "family": family, "decision": "fix_validation_failure", "expression": expression, "source": source}
+    row["metrics"] = {} if fitness is None else {"fitness": fitness, "sharpe": fitness * 2, "turnover": 0.1}
+    return json.dumps(row)
+
+
+def test_brief_lists_recently_tried_families_whatever_their_status(tmp_path):
+    research = tmp_path / "research"
+    families = {"old_strong": _family(2.0)}
+    families["asset_growth_a"] = _family(0.07, status="development")
+    _write_memory(research, families)
+    rows = [
+        _decision(1, "asset_growth_a", 0.05),
+        _decision(2, "asset_growth_a", 0.07, expression="rank(-ts_delta(assets, 252) / assets)"),
+        _decision(3, "probe", None),
+        _decision(4, "mocked", 3.0, source="mock"),
+        _decision(5, "deleveraging", 0.02),
+        _decision(6, "asset_growth_a", 0.01),
+    ]
+    _write_csv(research / "logs" / "experiment_decisions.jsonl", rows)
+
+    brief = build_research_brief(research, top=1, recent=1)
+
+    assert [item["family"] for item in brief["top_families"]] == ["old_strong"]
+    recent = brief["recent_families"]
+    assert [item["family"] for item in recent] == ["asset_growth_a", "deleveraging", "probe"]
+    assert recent[0] == {
+        "family": "asset_growth_a",
+        "status": "development",
+        "rounds": 3,
+        "errors": 0,
+        "last_recorded_at": "2026-12-01T00:06:00Z",
+        "last_decision": "fix_validation_failure",
+        "best": {"candidate_id": "asset_growth_a_2", "expression": "rank(-ts_delta(assets, 252) / assets)", "metrics": {"sharpe": 0.14, "fitness": 0.07, "turnover": 0.1}},
+    }
+    assert recent[2]["errors"] == 1 and recent[2]["best"] is None and recent[2]["status"] is None
+
+
+def test_brief_caps_recent_families_and_notes_and_cuts_long_expressions(tmp_path):
+    import os
+
+    from app.brief import MAX_NOTES_LISTED, MAX_RECENT_FAMILIES, RECENT_FAMILY_TEXT
+
+    research = tmp_path / "research"
+    _write_memory(research, {})
+    rows = [_decision(index, f"f{index}", 0.1, expression="x" * (RECENT_FAMILY_TEXT + 5)) for index in range(MAX_RECENT_FAMILIES + 5)]
+    _write_csv(research / "logs" / "experiment_decisions.jsonl", rows)
+    notes = research / "notes"
+    notes.mkdir(parents=True)
+    for index in range(MAX_NOTES_LISTED + 3):
+        path = notes / f"note_{index:03d}_stop.md"
+        path.write_text("stopped", encoding="utf-8")
+        os.utime(path, (1_000_000 + index, 1_000_000 + index))
+    (notes / "ignored.txt").write_text("x", encoding="utf-8")
+
+    brief = build_research_brief(research)
+
+    recent = brief["recent_families"]
+    assert len(recent) == MAX_RECENT_FAMILIES and recent[0]["family"] == f"f{MAX_RECENT_FAMILIES + 4}"
+    assert recent[0]["best"]["expression"].endswith("...[truncated 5 chars]")
+    assert brief["research_notes"]["count"] == MAX_NOTES_LISTED + 3
+    assert len(brief["research_notes"]["newest"]) == MAX_NOTES_LISTED
+    assert brief["research_notes"]["newest"][0] == f"note_{MAX_NOTES_LISTED + 2:03d}_stop.md"
