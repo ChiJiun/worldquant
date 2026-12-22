@@ -218,6 +218,7 @@ def test_option_table_covers_exactly_the_allowed_subcommands() -> None:
         "--limit 1 --current-run=1",
         "--limit 1 extra",
         "--limit=1 --decay -1",
+        "--limit 1 --skip-research-gate",
     ],
 )
 def test_simulate_needs_limit_one_and_no_escape_hatches(config, repo: Path, options: str) -> None:
@@ -235,6 +236,30 @@ def test_simulate_is_let_through_once_per_round(config, repo: Path, limit: str) 
 
     second = _decide(config, repo, "Bash", {"command": command})
     assert second is not None and "already ran" in second
+
+
+@pytest.mark.parametrize(
+    "options",
+    ["", "--candidate-id", "--candidate-id A1 --allow-mock", "--candidate-id A1 --candidate-id B2", "--candidate-id ../x", "--cand A1"],
+)
+def test_robustness_check_options_are_checked(config, repo: Path, options: str) -> None:
+    command = f"{PY} -m app robustness-check {options}".strip()
+    assert _decide(config, repo, "Bash", {"command": command}) is not None
+    assert not Path(config.simulate_marker).exists()
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("simulate --limit 1", "robustness-check --candidate-id A1"),
+        ("robustness-check --candidate-id A1 --result-id abc", "simulate --limit 1"),
+        ("robustness-check --candidate-id A1", "robustness-check --candidate-id B2"),
+    ],
+)
+def test_simulate_and_robustness_check_share_one_call_per_round(config, repo: Path, first: str, second: str) -> None:
+    assert _decide(config, repo, "Bash", {"command": f"{PY} -m app {first}"}) is None
+    blocked = _decide(config, repo, "Bash", {"command": f"{PY} -m app {second}"})
+    assert blocked is not None and "already ran" in blocked
 
 
 @pytest.mark.parametrize("path", ["README.md", "research/state/family_memory.json", ".env.example", "data/candidates.jsonl"])

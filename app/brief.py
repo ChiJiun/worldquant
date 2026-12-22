@@ -28,6 +28,7 @@ from app.correlations import (
 from app.ga import summarize_ga_runs
 from app.models import utc_now_iso
 from app.research import _existing_family_memory_path, _is_mock_candidate, _load_memory
+from app.research_gate import budget_left, family_usage, gate_summary, read_decision_rows
 from app.research_paths import research_paths
 from app.selection import (
     load_passed_alpha_records,
@@ -62,7 +63,7 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
     families = {str(name): family for name, family in families.items() if isinstance(family, dict)}
 
     saturation, cache_status, cached = _saturation_by_family(research_dir, paths.alpha_correlations, families)
-    rows, skipped_lines = _decision_rows(paths.experiment_decisions)
+    rows, skipped_lines = read_decision_rows(paths.experiment_decisions)
     decisions = [_compact_decision(row) for row in reversed(rows[-recent:])]
 
     ranked = sorted(families.items(), key=lambda item: _rank_key(item[1]), reverse=True)
@@ -78,6 +79,10 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
         reverse=True,
     )
     lessons = memory.get("lessons") if isinstance(memory.get("lessons"), list) else []
+    usage = family_usage(rows)
+    recent_families = _recent_families(rows, families)
+    for entry in recent_families:
+        entry["budget_left"] = budget_left(usage.get(entry["family"], {}))
 
     return {
         "generated_at": utc_now_iso(),
@@ -92,7 +97,8 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
         "recent_decisions": decisions,
         "decisions_skipped_lines": skipped_lines,
         "recent_lessons": [_compact_lesson(item) for item in reversed(lessons[-recent:]) if isinstance(item, dict)],
-        "recent_families": _recent_families(rows, families),
+        "recent_families": recent_families,
+        "research_gate": gate_summary(rows),
         "research_notes": _research_notes(paths.notes_dir),
         "correlation_cache": {
             "status": cache_status,
@@ -169,28 +175,6 @@ def _compact_lesson(lesson: Dict[str, Any]) -> Dict[str, Any]:
         "summary": _text(lesson.get("summary")),
         "next_use": _text(lesson.get("next_use")),
     }
-
-
-def _decision_rows(path: Path) -> Tuple[List[Dict[str, Any]], int]:
-    """Every decision row in file order, and how many non-blank lines were not JSON objects."""
-    if not path.exists():
-        return [], 0
-    rows: List[Dict[str, Any]] = []
-    skipped = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            row = json.loads(stripped)
-        except json.JSONDecodeError:
-            skipped += 1
-            continue
-        if not isinstance(row, dict):
-            skipped += 1
-            continue
-        rows.append(row)
-    return rows, skipped
 
 
 def _recent_families(rows: List[Dict[str, Any]], families: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:

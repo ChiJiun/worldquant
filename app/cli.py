@@ -22,9 +22,11 @@ from app.research import (
     record_passed_alpha,
     summarize_workflow_state,
 )
+from app.research_gate import check_candidates
 from app.research_paths import research_paths
+from app.robustness import run_robustness_check
 from app.selection import load_passed_alpha_records, passed_alphas_path, run_selection_pipeline
-from app.simulator import SimulateRunner, render_metrics
+from app.simulator import SimulateRunner, read_candidates, render_metrics
 from app.validation import validate_candidate_from_memory
 
 # Failures that should end a command with ``error: ...`` and exit code 1 instead of a traceback: bad
@@ -54,6 +56,14 @@ def make_parser() -> argparse.ArgumentParser:
         help=(
             "Smoke-test only: let the mock client run under WQ_DRY_RUN=true / WQ_CLIENT_MODE=mock. Rows written to "
             "research/ are tagged source=mock and skipped by select-alphas; point WQ_RESEARCH_DIR at a temporary directory"
+        ),
+    )
+    simulate.add_argument(
+        "--skip-research-gate",
+        action="store_true",
+        help=(
+            "Skip the pre-submit research gate (BRAIN-rejected fields/operators, family budget, weak root, "
+            "hypothesis note, coarse windows). For manual runs only; the unattended researcher cannot pass it"
         ),
     )
     simulate.add_argument("--instrument-type", default=None, help="Override BRAIN instrumentType for this simulation")
@@ -95,6 +105,18 @@ def make_parser() -> argparse.ArgumentParser:
         "--result-id",
         default=None,
         help="BRAIN alpha id to pick when the same candidate id was reused across families; alone, it is looked up across every family (memory, decisions log, CSVs)",
+    )
+
+    robust = subparsers.add_parser(
+        "robustness-check",
+        help="Re-simulate one recorded alpha on another universe and neutralization (live BRAIN API, 2 simulations)",
+    )
+    robust.add_argument("--candidate-id", required=True, help="Candidate id of a live decision row with metrics")
+    robust.add_argument("--result-id", default=None, help="BRAIN alpha id to pick when the candidate id was reused")
+    robust.add_argument(
+        "--allow-mock",
+        action="store_true",
+        help="Allow the mock client (dry-run smoke test); the report is tagged source=mock and ignored by select-alphas",
     )
 
     research = subparsers.add_parser("research", help="Summarize the current research loop state")
@@ -357,11 +379,37 @@ def main(argv: Optional[List[str]] = None) -> int:
             input_path = temp_input
         else:
             input_path = Path(args.input) if args.input else settings.candidate_file
+        if not args.skip_research_gate:
+            try:
+                gated = read_candidates(input_path)
+            except CLI_ERRORS as exc:
+                return _report_error(exc)
+            if args.limit is not None:
+                gated = gated[: args.limit]
+            paths = research_paths(settings.research_dir)
+            reasons = check_candidates(gated, paths.experiment_decisions, paths.notes_dir, settings.fields_config)
+            if reasons:
+                for reason in reasons:
+                    print(f"error: research gate: {reason}", file=sys.stderr)
+                return 1
         try:
             run_dir = SimulateRunner(settings, client).run(input_path, limit=args.limit, archive_run=not args.current_run)
         except CLI_ERRORS as exc:
             return _report_error(exc)
         print(run_dir)
+        return 0
+
+    if args.command == "robustness-check":
+        if _is_mock_client(settings) and not args.allow_mock:
+            parser.error(
+                "robustness-check needs a live BRAIN client; set WQ_DRY_RUN=false and WQ_CLIENT_MODE=requests, "
+                "or pass --allow-mock for a smoke run against a temporary WQ_RESEARCH_DIR"
+            )
+        try:
+            report = run_robustness_check(settings, client, args.candidate_id, result_id=args.result_id)
+        except CLI_ERRORS as exc:
+            return _report_error(exc)
+        print(render_metrics_payload(report))
         return 0
 
     if args.command == "result":

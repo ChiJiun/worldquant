@@ -27,7 +27,7 @@ Run every command with the interpreter that has this project installed (`.venv\S
 ## Safety
 
 - `.env` holds the user's BRAIN credentials. Never read, print, copy or commit its values; `python -m app settings` shows only `has_username` / `has_password`.
-- `simulate`, `login-check`, `result`, `fetch-correlations`, `validate-candidate --refresh` and `record-passed-alpha --fetch-metrics` talk to the live BRAIN API when `WQ_DRY_RUN=false`. Run them only because the user asked for this workflow to run; never inside tests or as a "quick check".
+- `simulate`, `robustness-check`, `login-check`, `result`, `fetch-correlations`, `validate-candidate --refresh` and `record-passed-alpha --fetch-metrics` talk to the live BRAIN API when `WQ_DRY_RUN=false`. Run them only because the user asked for this workflow to run; never inside tests or as a "quick check".
 - `WQ_DRY_RUN=true` is the program default and what `.env.example` ships with. Under it every command uses `MockBrainClient`, and four calls are refused: `simulate` and `fetch-correlations` without `--allow-mock`, `record-passed-alpha --fetch-metrics`, `validate-candidate --refresh` (the last two have no override). `simulate --allow-mock` still appends to `research/`, but the recorder tags those rows `source=mock` in `experiment_decisions.jsonl` and in the `source` column of `passed_alphas.csv` / `failed_alphas.csv` (real results are `live`; a CSV written before the column existed is upgraded on the next append, old rows stay blank and count as live), and `select-alphas` skips `source=mock` rows and reports `mock_rows_skipped`. The marker also shows as `metrics.raw.mode=mock` / `metrics.alpha_id=mock-...` in `family_memory.json`, `experiment_decisions.jsonl`, `outputs/simulate_results.jsonl` and `outputs/current_run/results.jsonl`; the `result_id` itself is still the first 12 hex chars of the expression's md5. Family memory protects itself only twice: `_is_better_candidate` never accepts a mock snapshot, so a mock never becomes `global_best`; a family `best_candidate` does accept mocks but the first real result replaces it unconditionally; `recent_candidates` has no protection. Before step 5 run `python -m app settings` and confirm `dry_run=False` and `client_mode=requests`; if it says `dry_run=True`, stop and ask the user instead of simulating. For a deliberate dry-run smoke test set `WQ_RESEARCH_DIR`, `WQ_OUTPUT_DIR`, `WQ_CANDIDATE_FILE` and `WQ_LOG_DIR` to a temporary directory as one-shot shell variables (never in `.env`) and pass `--allow-mock`.
 - Do not edit files under `research/state/` or `research/logs/` by hand; the recorder owns them. Hand-maintained files are `research/notes/` and `research/submissions/submitted_alphas.csv` (one row per real submission); manually verified alphas go through `python -m app record-passed-alpha`.
 
@@ -58,7 +58,7 @@ Start every round with the read-only brief (no API calls):
 C:\Users\USER\anaconda3\python.exe -m app research-brief
 ```
 
-It condenses research memory into one JSON of bounded size: `global_best`, `top_families` (best live fitness first, with status, failure modes, best candidate and latest lesson), `saturated_families` (families with a submitted alpha or a passed alpha whose cached BRAIN self-correlation is at or above 0.7; do not spend a round tuning these unless the change targets decorrelation), `stopped_families` (most-tested first), `recent_decisions` and `recent_lessons` (both newest first), `recent_families` (the 50 families with the newest live decisions, newest first, whatever their status: rounds, errors, last decision and the best expression with its Sharpe / fitness / turnover; a family the researcher gave up on early is not `stopped` in memory, because the recorder stops a family only after five rounds without improvement, so this list is where earlier weak ideas show up), `research_notes` (the newest 50 file names in `research/notes/`), and `ga` (the newest template genetic algorithm runs under `research/ga/`, which simulate on their own outside this workflow; their passed alphas are in `passed_alphas.csv` with `source=ga` and family `ga:<run>`, but not in `family_memory.json`, so `validate-candidate` cannot find them; this workflow never runs `ga-run`). Treat saturated and stopped families as off limits for blind tuning. `--top` and `--recent` (default 10, at most 100) widen the lists; expressions and lesson texts longer than 2000 characters are cut and marked `...[truncated N chars]`. `family_memory.json` and `experiment_decisions.jsonl` are megabytes once research has run for a while, so do not read them whole; open them only to look up a specific family or candidate the brief points to.
+It condenses research memory into one JSON of bounded size: `global_best`, `top_families` (best live fitness first, with status, failure modes, best candidate and latest lesson), `saturated_families` (families with a submitted alpha or a passed alpha whose cached BRAIN self-correlation is at or above 0.7; do not spend a round tuning these unless the change targets decorrelation), `stopped_families` (most-tested first), `recent_decisions` and `recent_lessons` (both newest first), `recent_families` (the 50 families with the newest live decisions, newest first, whatever their status: rounds, errors, last decision and the best expression with its Sharpe / fitness / turnover; a family the researcher gave up on early is not `stopped` in memory, because the recorder stops a family only after five rounds without improvement, so this list is where earlier weak ideas show up), `research_notes` (the newest 50 file names in `research/notes/`), `research_gate` (the `simulate` gate's limits and the fields / operators BRAIN already rejected; each `recent_families` entry also has `budget_left`), and `ga` (the newest template genetic algorithm runs under `research/ga/`, which simulate on their own outside this workflow; their passed alphas are in `passed_alphas.csv` with `source=ga` and family `ga:<run>`, but not in `family_memory.json`, so `validate-candidate` cannot find them; this workflow never runs `ga-run`). Treat saturated and stopped families as off limits for blind tuning. `--top` and `--recent` (default 10, at most 100) widen the lists; expressions and lesson texts longer than 2000 characters are cut and marked `...[truncated N chars]`. `family_memory.json` and `experiment_decisions.jsonl` are megabytes once research has run for a while, so do not read them whole; open them only to look up a specific family or candidate the brief points to.
 
 Also read every round (small files):
 
@@ -81,6 +81,18 @@ If `research/` is missing, run:
 C:\Users\USER\anaconda3\python.exe -m app init-research
 ```
 
+## Overfitting Guard
+
+The aim is an alpha with an economic reason to work out of sample, not the highest in-sample Fitness. `simulate` enforces the hard part (README "研究守門"); a refused simulate prints `error: research gate: ...`, sends nothing and writes nothing. Do not work around a refusal by renaming the family or nudging a number: do what the message says (stop the family, drop the field, write the note).
+
+- **Hypothesis first.** Before a family's first simulation write `research/notes/<family>_hypothesis.md` with the market mechanism, the observable proxy, the expected direction and horizon, the expected failure modes and how it differs from families in `recent_families`. It must contain the words mechanism, proxy and direction, and the family name may use only letters, digits, `_` and `-`.
+- **Simplest root.** The `new_family_root` candidate is the plainest form of the proxy, such as `rank(proxy)` or `group_neutralize(rank(proxy), industry)`, with default settings. If its |Sharpe| is below 0.5 the idea has no signal: stop the family. The gate refuses further simulations of it.
+- **Budget.** A family gets 8 live simulations in total, errors included (`budget_left` in `recent_families`). Spend them on substantively different changes, not on walking one number.
+- **Coarse parameters.** `ts_*` lookback windows come only from `windows` in `config/fields.json` (5, 20, 60, 120, 252); a weight in a combination is 0.5 or 1. Prefer removing a term to adding one.
+- **Blocklist.** `research_gate.invalid_fields` / `invalid_operators` in the brief are names BRAIN already rejected. Never use them; the gate refuses them in every family.
+- **Robustness before submission.** Before a candidate is recommended, run `python -m app robustness-check --candidate-id <id>` on it (two live simulations: another universe and another neutralization; both must keep at least 70% of the Sharpe). In an unattended round it replaces that round's simulate. `select-alphas` blocks an alpha whose latest check failed.
+- **Prefer the simpler candidate.** When several variants of a family are within 0.1 Fitness of the best, recommend the one with the fewest terms and tuned numbers.
+
 ## One-Round Workflow
 
 The workflow has two loops:
@@ -102,7 +114,7 @@ Perform one loop at a time.
    - Identify best global candidate, best family candidate, recent failures, and stopped families.
    - If any candidate has `Fitness > 1.2` and `Turnover < 40`, prioritize validation over more tuning.
    - Once a family has a pass-worthy candidate, stay in `pass_alpha_improvement_loop` until validation blocks clear or the family is stopped.
-   - Before opening a new family (`changed_dimension` `new_family_root`), compare the idea with `recent_families` and the `research_notes` file names. Do not reopen an idea that already came back weak under a new family name: continue that family with a substantively different change (keeping its family name and a parent), or pick a different idea.
+   - Read the Overfitting Guard section above before designing anything. Before opening a new family (`changed_dimension` `new_family_root`), compare the idea with `recent_families` and the `research_notes` file names. Do not reopen an idea that already came back weak under a new family name: continue that family with a substantively different change (keeping its family name and a parent), or pick a different idea.
 
 2. Choose exactly one mode:
    - `literature_scout`: find mechanism, no formula.
@@ -213,7 +225,7 @@ If a setting is overridden, include it in `changed_dimension` and `notes` in `da
 
    When the action is `stop_family`, write `research/notes/<family>_stop.md` with the best expression tried, its metrics and why the family stopped, so later rounds see it in `research_notes`.
 
-8. Before recommending submission, run the selection gate:
+8. Before recommending submission, run `python -m app robustness-check --candidate-id <id>` (live, two simulations; see Overfitting Guard), then the selection gate:
    - select the best representative inside each high-correlation variant cluster
    - verify the candidate still preserves the family/hypothesis economic meaning
    - compare against `research/submissions/submitted_alphas.csv`
@@ -239,7 +251,7 @@ Use these fixed files/directories:
 - `research/logs/final_selection_reports.jsonl`: append-only final selection history.
 - `outputs/submit_queue.csv`: final recommended submission queue after variant, economic-meaning, and submitted-correlation gates.
 
-Do not create ad hoc Markdown reports, extra analysis files, new prompt files, or per-round notes unless the user explicitly asks; the `stop_family` note in step 7 is the exception.
+Do not create ad hoc Markdown reports, extra analysis files, new prompt files, or per-round notes unless the user explicitly asks; the `stop_family` note in step 7 and the family hypothesis note required by the Overfitting Guard are the exceptions.
 
 Validation commands should print to stdout by default. Use `--write-artifact` only when the user explicitly asks to persist validation reports.
 
@@ -263,7 +275,7 @@ Do not stop the workflow just because one experiment finished.
 Continue the loop until one of these is true:
 
 - A candidate is submit-worthy: platform checks are acceptable, Fitness and Sharpe are near or above submission thresholds, turnover is acceptable, weight concentration passes, sub-universe Sharpe passes, and self-correlation is not blocking.
-- The family stop rule triggers: five consecutive variants without meaningful improvement or three repeated dominant failures.
+- The family stop rule triggers: five consecutive variants without meaningful improvement, three repeated dominant failures, a root with |Sharpe| below 0.5, or the family's 8-simulation budget is used up.
 - The user explicitly stops the workflow.
 - A safety limit for the current invocation is reached; in that case, report the current best candidate and the exact next action, but do not call the research complete.
 

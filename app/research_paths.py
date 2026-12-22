@@ -27,6 +27,7 @@ class ResearchPaths:
     hypotheses: Path
     failure_taxonomy: Path
     alpha_correlations: Path
+    robustness_reports: Path
 
 
 def research_paths(root: Path) -> ResearchPaths:
@@ -58,6 +59,7 @@ def research_paths(root: Path) -> ResearchPaths:
         hypotheses=notes_dir / "hypotheses.md",
         failure_taxonomy=root / "failure_taxonomy.json",
         alpha_correlations=state_dir / "alpha_correlations.json",
+        robustness_reports=logs_dir / "robustness_reports.jsonl",
     )
 
 

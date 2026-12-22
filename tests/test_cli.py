@@ -62,6 +62,7 @@ def test_simulate_accepts_per_run_setting_overrides(settings, monkeypatch):
     exit_code = main([
         "simulate",
         "--allow-mock",
+        "--skip-research-gate",
         "--limit",
         "1",
         "--current-run",
@@ -295,7 +296,7 @@ def test_simulate_cli_allow_mock_tags_rows_and_select_alphas_skips_them(settings
         encoding="utf-8",
     )
 
-    exit_code = main(["simulate", "--allow-mock", "--limit", "1", "--current-run"])
+    exit_code = main(["simulate", "--allow-mock", "--skip-research-gate", "--limit", "1", "--current-run"])
 
     assert exit_code == 0
     captured = capsys.readouterr()

@@ -1,16 +1,16 @@
 {
   "price_fields": ["close", "open", "high", "low", "vwap", "returns"],
-  "volume_fields": ["volume", "adv20", "adv60", "adv5"],
-  "fundamental_fields": ["assets", "ebitda", "eps", "sales", "cashflow", "book_value", "operating_margin", "debt", "pretax_income", "enterprise_value", "equity"],
-  "sentiment_fields": ["sentiment_score", "buzz", "sentiment_daily_avg", "relevance"],
-  "analyst_fields": ["analyst_rating", "target_price", "eps_estimate", "surprise"],
+  "volume_fields": ["volume", "adv20"],
+  "fundamental_fields": ["assets", "ebitda", "eps", "sales", "cashflow", "debt", "pretax_income", "enterprise_value", "equity"],
+  "sentiment_fields": ["sentiment_daily_avg", "relevance"],
+  "analyst_fields": [],
   "group_fields": ["sector", "industry", "subindustry"],
-  "windows": [5, 10, 20, 40, 60, 120, 252],
+  "windows": [5, 20, 60, 120, 252],
   "decays": [3, 5, 10, 20],
   "wrappers": ["rank", "zscore", "ts_rank", "ts_decay_linear"],
-  "operator_ids": ["ts_rank", "ts_mean", "ts_std_dev", "ts_delta", "ts_min", "ts_max", "group_neutralize", "rank", "zscore", "quantile", "abs", "log", "sign", "sub", "add", "mul", "div"],
+  "operator_ids": ["ts_rank", "ts_mean", "ts_std_dev", "ts_delta", "ts_min", "group_neutralize", "rank", "zscore", "quantile", "abs", "log", "sign", "sub", "add", "mul"],
   "metadata": {
-    "source": "Minimal local BRAIN field/operator catalog for API simulation smoke tests",
+    "source": "Minimal local BRAIN field/operator catalog for API simulation smoke tests; entries BRAIN rejected as unknown or inaccessible for this account were removed (2026-12-23)",
     "last_sync": "2026-05-08"
   }
 }

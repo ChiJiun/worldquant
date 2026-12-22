@@ -22,6 +22,7 @@ from app.correlations import (
 from app.models import utc_now_iso
 from app.research import is_mock_source
 from app.research_paths import existing_or_new, research_paths
+from app.robustness import latest_robustness_verdicts
 
 
 REGISTRY_FIELDS = [
@@ -194,8 +195,10 @@ def run_selection_pipeline(
     clusters = connected_components(records, edges)
     best, rejected = select_cluster_representatives(clusters)
     meaning_rejected = reject_economic_meaning_drift(best)
+    robustness_rejected = reject_failed_robustness(best, latest_robustness_verdicts(research_dir))
     submitted_rejected = reject_submitted_correlations(best, submitted, correlation_cache)
     rejected.extend(meaning_rejected)
+    rejected.extend(robustness_rejected)
     rejected.extend(submitted_rejected)
     queue = build_submit_queue([record for record in best if record.status == "best"])
 
@@ -518,6 +521,22 @@ def reject_economic_meaning_drift(best: List[AlphaRecord]) -> List[AlphaRecord]:
             record.status = "rejected_economic_meaning"
             record.reject_reason = record.economic_meaning_status
             rejected.append(record)
+    return rejected
+
+
+def reject_failed_robustness(best: List[AlphaRecord], verdicts: Dict[str, Dict[str, Any]]) -> List[AlphaRecord]:
+    """Reject a cluster winner whose newest ``robustness-check`` report failed; no report blocks nothing."""
+    rejected: List[AlphaRecord] = []
+    for record in best:
+        if record.status != "best":
+            continue
+        report = verdicts.get(record.alpha_id)
+        if report is None or report.get("verdict") != "fail":
+            continue
+        ratios = ",".join(f"{entry.get('name')}={entry.get('sharpe_ratio')}" for entry in report.get("variants") or [])
+        record.status = "rejected_robustness"
+        record.reject_reason = f"robustness_failed:{ratios}"
+        rejected.append(record)
     return rejected
 
 
