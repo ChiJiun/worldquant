@@ -28,7 +28,7 @@ from app.correlations import (
 from app.ga import summarize_ga_runs
 from app.models import utc_now_iso
 from app.research import _existing_family_memory_path, _is_mock_candidate, _load_memory
-from app.research_gate import budget_left, family_usage, gate_summary, read_decision_rows
+from app.research_gate import budget_left, family_usage, gate_summary, read_decision_rows, read_failed_rows
 from app.research_paths import research_paths
 from app.selection import (
     load_passed_alpha_records,
@@ -98,7 +98,7 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
         "decisions_skipped_lines": skipped_lines,
         "recent_lessons": [_compact_lesson(item) for item in reversed(lessons[-recent:]) if isinstance(item, dict)],
         "recent_families": recent_families,
-        "research_gate": gate_summary(rows),
+        "research_gate": gate_summary(rows, read_failed_rows(paths.failed_alphas)),
         "research_notes": _research_notes(paths.notes_dir),
         "correlation_cache": {
             "status": cache_status,

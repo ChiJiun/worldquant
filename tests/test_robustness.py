@@ -94,6 +94,42 @@ def test_a_variant_brain_rejects_fails_the_check(settings):
     assert report["variants"][0]["error_type"] == "SimulationRejected"
 
 
+def test_a_variant_without_a_brain_verdict_makes_the_report_incomplete(settings):
+    _write_decision(settings.research_dir)
+
+    class Flaky(SettingsAwareMock):
+        def poll(self, simulation_id):
+            raise TimeoutError("poll timed out")
+
+    report = run_robustness_check(settings, Flaky({}), "EPS_4")
+    assert report["verdict"] == "incomplete"
+    assert report["variants"][0]["rejected_by_brain"] is False
+
+
+
+def test_an_incomplete_live_report_blocks_nothing(tmp_path):
+    research, outputs = tmp_path / "research", tmp_path / "outputs"
+    _write_passed(research, "alphaEPS4")
+    _report(research, "incomplete")
+    run_selection_pipeline(research, outputs)
+    assert _queue_ids(outputs) == ["alphaEPS4"]
+
+
+def test_baseline_settings_come_from_the_brain_result_when_recorded(settings):
+    raw = {"settings": {"universe": "TOP1000", "neutralization": "SECTOR", "decay": 10}}
+    _write_decision(settings.research_dir, metrics={"sharpe": 2.0, "alpha_id": "alphaEPS4", "raw": raw}, metadata={})
+    client = SettingsAwareMock({})
+
+    report = run_robustness_check(settings, client, "EPS_4")
+
+    assert report["base_settings"] == {"universe": "TOP1000", "neutralization": "SECTOR"}
+    assert report["base_settings_from"] == "brain_result"
+    assert client.submitted == [
+        {"universe": "TOP3000", "neutralization": "SECTOR", "decay": 10},
+        {"universe": "TOP1000", "neutralization": "INDUSTRY", "decay": 10},
+    ]
+
+
 def test_find_recorded_alpha_skips_mock_and_metricless_rows_and_honours_result_id(settings):
     _write_decision(settings.research_dir, result_id="first", metrics={"sharpe": 1.0})
     _write_decision(settings.research_dir, result_id="second", metrics={"sharpe": 1.5})
@@ -166,7 +202,19 @@ def test_robustness_check_cli_refuses_the_mock_client_without_allow_mock(setting
     assert "needs a live BRAIN client" in capsys.readouterr().err
 
 
+def test_robustness_check_cli_smoke_run_on_mock_rows(settings, monkeypatch, capsys):
+    monkeypatch.chdir(settings.candidate_file.parent.parent)
+    settings.ensure_directories()
+    assert main(["simulate", "--allow-mock", "--skip-research-gate", "--expression", "rank(close)", "--candidate-id", "C1", "--current-run"]) == 0
+    capsys.readouterr()
+
+    assert main(["robustness-check", "--candidate-id", "C1", "--allow-mock"]) == 0
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["source"] == "mock" and report["verdict"] == "pass"
+
+
 def test_robustness_check_cli_reports_an_unknown_candidate(settings, monkeypatch, capsys):
     monkeypatch.chdir(settings.candidate_file.parent.parent)
     assert main(["robustness-check", "--candidate-id", "NOPE", "--allow-mock"]) == 1
-    assert "no live decision row" in capsys.readouterr().err
+    assert "no decision row with a Sharpe for NOPE" in capsys.readouterr().err

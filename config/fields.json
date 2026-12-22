@@ -2,7 +2,7 @@
   "price_fields": ["close", "open", "high", "low", "vwap", "returns"],
   "volume_fields": ["volume", "adv20"],
   "fundamental_fields": ["assets", "ebitda", "eps", "sales", "cashflow", "debt", "pretax_income", "enterprise_value", "equity"],
-  "sentiment_fields": ["sentiment_daily_avg", "relevance"],
+  "sentiment_fields": [],
   "analyst_fields": [],
   "group_fields": ["sector", "industry", "subindustry"],
   "windows": [5, 20, 60, 120, 252],

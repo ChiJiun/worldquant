@@ -343,11 +343,11 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 
 研究守門（`app/research_gate.py`）：`simulate` 送出前先檢查這次要送的每條候選（有 `--limit` 時只檢查前 N 條），任一條不符合就印 `error: research gate: ...` 並以 exit code 1 結束，整批都不送、不寫任何 artifact：
 
-- expression 用到 BRAIN 已拒收的欄位或 operator：從 `research/logs/experiment_decisions.jsonl` live 錯誤列的訊息擷取（`unknown variable "X"`、`Invalid data field X`、`inaccessible or unknown operator "Y"`），比對時以完整識別字為單位（`eps` 不會擋到 `est_eps`）。歷史紀錄直接算數，不需要另外的狀態檔。
-- family 已用掉 8 次 live simulate（`FAMILY_SIMULATION_BUDGET`；錯誤列也算，同一批裡的候選一起累計）。
+- expression 用到 BRAIN 已拒收的欄位或 operator：從 `research/logs/experiment_decisions.jsonl` 與 `research/logs/failed_alphas.csv` 非 mock 錯誤列的訊息擷取（`unknown variable "X"`、`Invalid data field X`、`inaccessible or unknown operator "Y"`），比對時以完整識別字為單位（`eps` 不會擋到 `est_eps`）。某個名稱只要出現在任何一條跑出 Sharpe / fitness 的非 mock 列的 expression 裡，就不列入黑名單（舊的拒收可能來自當時的設定或權限），所以用過可以的欄位不會被永久擋下。歷史紀錄直接算數，不需要另外的狀態檔。
+- family 已用掉 8 次 live simulate（`FAMILY_SIMULATION_BUDGET`；同一批裡的候選一起累計）。只算 BRAIN 真的跑出結果或拒收的列：有 Sharpe / fitness、`error_type` 是 `SimulationRejected`，或錯誤訊息是 `Simulation failed with status=...`、`Simulation submit failed: status=4xx`；登入失敗、連線錯誤、5xx、poll 逾時沒有對這個想法給出判斷，不算，所以 BRAIN 或網路中斷不會耗掉 family 的次數。
 - family 第一條有指標的結果 |Sharpe| < 0.5（`ROOT_MIN_ABS_SHARPE`）：想法本身沒有訊號，不准靠調參救回來。用絕對值，所以方向反了的強訊號（例如 Sharpe -0.9）可以改號後繼續。
-- 新 family（還沒有任何 live 紀錄）沒有 `research/notes/<family>_hypothesis.md`，或筆記裡沒有寫到 mechanism、proxy、direction 三個詞；family 名稱只能用英數字、`_`、`-`（和守門員允許的筆記檔名一致）。
-- `ts_*` operator 最後一個整數參數（lookback 窗口）不在 `config/fields.json` 的 `windows`（5、20、60、120、252）裡。
+- 新 family（還沒有任何算進次數的紀錄）沒有 `research/notes/<family>_hypothesis.md`，或筆記裡沒有寫到 mechanism、proxy、direction 三個詞；family 名稱只能用英數字、`_`、`-`（和守門員允許的筆記檔名一致）。
+- `ts_*` operator 最後一個整數參數（lookback 窗口）不在 `config/fields.json` 的 `windows`（5、20、60、120、252）裡；1 一律允許（例如 `ts_delta(close, 1)`），`ts_decay_linear` 另外可用 `decays`。檔案不存在或讀不了時只關掉窗口檢查。
 
 `source=mock` 的列不算進次數與 root 判斷。手動測試時加 `--skip-research-gate` 可以略過全部檢查（例如 `--expression` 預設的 family `manual` 沒有假設筆記）；VM 守門員不放行這個選項，無人值守的研究員無法略過。
 
@@ -357,10 +357,10 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 C:\Users\USER\anaconda3\python.exe -m app robustness-check --candidate-id EPS_PRICE_YIELD_004
 ```
 
-- 從 `experiment_decisions.jsonl` 找這個 candidate 最新一筆有 Sharpe 的 live 列（同名 candidate 有多條時用 `--result-id` 指定），沿用它 candidate metadata 的 `simulation_settings`，再分別改成另一個 universe（原本 TOP1000 就改 TOP3000，否則改 TOP1000）與另一種中性化（原本 SECTOR 就改 INDUSTRY，否則改 SECTOR）。`simulate` 時用 CLI 旗標（例如 `--decay`）覆寫的設定沒有記在 decisions 列裡，重跑時不會套用。
-- 兩個變體的 Sharpe 都至少保有原本的 70%（`ROBUSTNESS_MIN_RATIO`）、且原本的 Sharpe 為正才算 `pass`；任一變體被 BRAIN 拒收或出錯就是 `fail`。
+- 從 `experiment_decisions.jsonl` 找這個 candidate 最新一筆有 Sharpe 的 live 列（同名 candidate 有多條時用 `--result-id` 指定），基準設定用 BRAIN 對原結果回報的設定（`metrics.raw.settings`，`simulate` 時的 CLI 覆寫也包含在內），沒有這個欄位時用 candidate metadata 的 `simulation_settings` 加上目前設定（報告的 `base_settings_from` 是 `brain_result` 或 `candidate_metadata`）；再分別改成另一個 universe（原本 TOP1000 就改 TOP3000，否則改 TOP1000）與另一種中性化（原本 SECTOR 就改 INDUSTRY，否則改 SECTOR）。
+- 兩個變體的 Sharpe 都至少保有原本的 70%（`ROBUSTNESS_MIN_RATIO`）、且原本的 Sharpe 為正才算 `pass`；原本的 Sharpe 不是正的、任一變體被 BRAIN 拒收或比例低於 70% 是 `fail`；變體沒拿到 BRAIN 的判斷（登入、網路、逾時）而其他條件都沒失敗時是 `incomplete`，不擋任何東西，之後可以重跑。
 - 報告附加到 `research/logs/robustness_reports.jsonl`。變體不是研究輪次，不寫 decisions log、family memory 與 passed / failed CSV，所以不佔 family 的 8 次。`select-alphas` 會擋最新一份 live 報告是 `fail` 的 alpha（見 Submit Queue Gate）。
-- dry-run / mock 下沒帶 `--allow-mock` 會以 exit code 2 拒絕；帶了寫出的報告標 `source=mock`，`select-alphas` 不採用。
+- dry-run / mock 下沒帶 `--allow-mock` 會以 exit code 2 拒絕；帶了會接受 `source=mock` 的 decisions 列（例如前一步 `simulate --allow-mock` 寫的），寫出的報告標 `source=mock`，`select-alphas` 不採用。同樣只對暫存的 `WQ_RESEARCH_DIR` 跑。
 
 模板基因演算法（GA）：在不呼叫 LLM 的情況下讓 BRAIN 持續 simulate。會打 live BRAIN API：
 

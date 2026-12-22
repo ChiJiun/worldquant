@@ -69,9 +69,22 @@ def test_rejected_operator_and_invalid_data_field_are_parsed():
     assert sorted(found["fields"]) == ["mdl109_vlc"]
 
 
+def test_a_name_that_later_worked_is_not_blocked():
+    rejected = _row("old", 1, error="payload={'message': 'Attempted to use unknown variable \"est_eps\"'}")
+    worked = dict(_row("new", 2, sharpe=1.8), expression="rank(ts_rank(est_eps / close, 252))")
+    worked_in_csv = {"source": "", "expression": "rank(relevance)", "sharpe": "0.4", "fitness": ""}
+    csv_rejected = {"source": "", "error": "unknown variable \"relevance\"", "candidate_id": "R1"}
+    mock_worked = dict(_row("m", 3, sharpe=1.0, source="mock"), expression="rank(target_price)")
+    mock_rejected_target = _row("t", 4, error="unknown variable \"target_price\"")
+
+    found = known_invalid_tokens([rejected, worked, csv_rejected, worked_in_csv, mock_worked, mock_rejected_target])
+
+    assert sorted(found["fields"]) == ["target_price"]
+
+
 def test_rejected_token_matches_whole_words_only(tmp_path):
     error = "unknown variable \"eps\""
-    rows = [_row("f", 1, error=error)]
+    rows = [_row("f", 0), _row("f", 1, error=error)]
     assert _check(tmp_path, rows, [AlphaCandidate("rank(est_eps / close)", "C", "f")]) == []
 
 
@@ -93,9 +106,55 @@ def test_weak_root_blocks_further_tuning_but_a_strong_negative_root_does_not(tmp
     assert negative == []
 
 
-def test_root_is_the_first_row_with_metrics_not_an_error_row(tmp_path):
-    rows = [_row("fam", 1, error="timeout"), _row("fam", 2, sharpe=0.1)]
+def test_root_is_the_first_row_with_metrics_not_an_error_row():
+    rows = [_row("fam", 1, error="Simulation failed with status=error payload={}"), _row("fam", 2, sharpe=0.1)]
     assert family_usage(rows)["fam"] == {"simulations": 2, "root_sharpe": 0.1, "root_candidate_id": "fam_2"}
+
+
+def test_budget_counts_only_simulations_brain_ran_or_rejected():
+    outage = [
+        _row("fam", 1, error="Login failed across auth modes: basic: 401"),
+        _row("fam", 2, error="HTTPSConnectionPool(host='x'): Max retries exceeded (ConnectionError)"),
+        _row("fam", 3, error="Simulation abc timed out after 60 polls. last_payload={}"),
+        _row("fam", 4, error="Simulation submit failed: status=503 body=busy"),
+    ]
+    assert family_usage(outage)["fam"]["simulations"] == 0
+    verdicts = [
+        _row("fam", 5, error="Simulation failed with status=error payload={'status': 'ERROR'}"),
+        _row("fam", 6, error="Simulation submit failed: status=400 body=bad expression"),
+        dict(_row("fam", 7, error="anything"), error_type="SimulationRejected"),
+    ]
+    assert family_usage(outage + verdicts)["fam"]["simulations"] == 3
+
+
+def test_an_outage_never_uses_up_a_family_budget(tmp_path):
+    rows = [_row("fam", 0)] + [_row("fam", i, error="Login failed across auth modes: 401") for i in range(1, 20)]
+    assert _check(tmp_path, rows, [AlphaCandidate("rank(close)", "C", "fam")]) == []
+
+
+def test_fields_rejected_in_failed_alphas_csv_are_blocked_too(tmp_path):
+    decisions, notes_dir, fields = _setup(tmp_path, [_row("fam", 1)])
+    failed = tmp_path / "failed_alphas.csv"
+    failed.write_text(
+        "recorded_at,candidate_id,family,expression,source,error\n"
+        '2026-05-20,OLD_1,old,"rank(relevance)",,"payload={\'message\': \'Attempted to use unknown variable ""relevance""\'}"\n'
+        '2026-05-21,MOCK_1,old,"rank(close)",mock,"unknown variable ""close"""\n',
+        encoding="utf-8-sig",
+    )
+    reasons = check_candidates(
+        [AlphaCandidate("rank(relevance) + rank(close)", "C", "fam")], decisions, notes_dir, fields, failed
+    )
+    assert len(reasons) == 1 and "'relevance'" in reasons[0] and "OLD_1" in reasons[0]
+
+
+def test_window_one_and_decay_linear_decays_are_allowed(tmp_path):
+    decisions, notes_dir, _fields = _setup(tmp_path, [_row("fam", 1)])
+    fields = tmp_path / "fields2.json"
+    fields.write_text(json.dumps({"windows": [5, 20], "decays": [3, 10]}), encoding="utf-8")
+    ok = AlphaCandidate("ts_decay_linear(ts_delta(close, 1), 10)", "C", "fam")
+    assert check_candidates([ok], decisions, notes_dir, fields) == []
+    bad = AlphaCandidate("ts_mean(close, 10)", "D", "fam")
+    assert len(check_candidates([bad], decisions, notes_dir, fields)) == 1
 
 
 def test_new_family_needs_a_hypothesis_note_naming_mechanism_proxy_direction(tmp_path):

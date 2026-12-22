@@ -387,7 +387,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.limit is not None:
                 gated = gated[: args.limit]
             paths = research_paths(settings.research_dir)
-            reasons = check_candidates(gated, paths.experiment_decisions, paths.notes_dir, settings.fields_config)
+            reasons = check_candidates(
+                gated, paths.experiment_decisions, paths.notes_dir, settings.fields_config, paths.failed_alphas
+            )
             if reasons:
                 for reason in reasons:
                     print(f"error: research gate: {reason}", file=sys.stderr)

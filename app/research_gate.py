@@ -6,13 +6,16 @@ variants). These checks run in ``simulate`` before anything is sent to BRAIN and
 when any candidate breaks one of them:
 
 - the expression uses a field or operator BRAIN already rejected as unknown or inaccessible
-  (read from the error rows of ``experiment_decisions.jsonl``, so history counts without a new state file);
-- the family already used ``FAMILY_SIMULATION_BUDGET`` live simulations;
+  (read from the error text of ``experiment_decisions.jsonl`` and ``failed_alphas.csv``, so history counts
+  without a new state file);
+- the family already used ``FAMILY_SIMULATION_BUDGET`` live simulations that BRAIN ran or rejected
+  (login, connection and timeout errors never reached a result and do not count);
 - the family's first simulation with metrics was too weak (``|Sharpe| < ROOT_MIN_ABS_SHARPE``),
   so the idea is not rescued by tuning;
 - a new family has no hypothesis note ``research/notes/<family>_hypothesis.md`` naming the mechanism,
   proxy and expected direction;
-- a ``ts_*`` lookback window is not one of the ``windows`` in ``config/fields.json``.
+- a ``ts_*`` lookback window is not one of the ``windows`` in ``config/fields.json`` (1 is always allowed,
+  and ``ts_decay_linear`` may also use the ``decays``).
 
 Mock rows (``source=mock``) never count toward the budget or the root check.
 """
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import csv
 import json
 import math
 import re
@@ -40,6 +44,8 @@ _FIELD_PATTERNS = (
 )
 _OPERATOR_PATTERNS = (re.compile(r"unknown operator\s+\\?[\"']([A-Za-z_][A-Za-z0-9_]*)"),)
 _TS_CALL = re.compile(r"\b(ts_[A-Za-z0-9_]+)\s*\(")
+# Error texts of simulations BRAIN ran to a terminal ERROR/FAIL or refused at submit: these spent a try.
+_BRAIN_VERDICT = re.compile(r"Simulation failed with status=|Simulation submit failed: status=4\d\d")
 
 
 def read_decision_rows(path: Path) -> Tuple[List[Dict[str, Any]], int]:
@@ -64,16 +70,27 @@ def read_decision_rows(path: Path) -> Tuple[List[Dict[str, Any]], int]:
     return rows, skipped
 
 
+def read_failed_rows(path: Path) -> List[Dict[str, Any]]:
+    """Rows of ``failed_alphas.csv`` (``utf-8-sig``, like every reader of that file); empty when it is missing."""
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return [dict(row) for row in csv.DictReader(handle)]
+
+
 def known_invalid_tokens(rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    """Fields and operators BRAIN rejected, from the ``error`` text of live decision rows.
+    """Fields and operators BRAIN rejected, from the ``error`` text of non-mock rows
+    (decision rows and ``failed_alphas.csv`` rows have the same keys for this).
 
     Returns ``{"fields": {name: {...}}, "operators": {name: {...}}}``; each entry keeps the first
-    rejection's ``candidate_id`` / ``family`` / ``recorded_at`` and how many rows hit it.
+    rejection's ``candidate_id`` / ``family`` / ``recorded_at`` and how many rows hit it. A name that any
+    non-mock row with a Sharpe or fitness uses is dropped: that simulation proves BRAIN accepts it (an old
+    rejection can come from other settings or data access the account had then), so a field is never
+    blocked for good once it has worked.
     """
+    rows = [row for row in rows if row.get("source") != "mock"]
     found: Dict[str, Dict[str, Dict[str, Any]]] = {"fields": {}, "operators": {}}
     for row in rows:
-        if row.get("source") == "mock":
-            continue
         text = str(row.get("error") or "")
         if not text:
             continue
@@ -90,29 +107,49 @@ def known_invalid_tokens(rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, 
                         },
                     )
                     entry["rows"] += 1
+    worked = [str(row.get("expression") or "") for row in rows if _has_result(row)]
+    for names in found.values():
+        for name in [name for name in names if any(_uses_token(expression, name) for expression in worked)]:
+            del names[name]
     return found
 
 
+def _has_result(row: Dict[str, Any]) -> bool:
+    """Decision rows keep metrics in ``metrics``; CSV rows have flat ``sharpe`` / ``fitness`` columns."""
+    metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else row
+    return any(_number(metrics.get(name)) is not None for name in ("sharpe", "fitness"))
+
+
 def family_usage(rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Per family: live simulations used (errors included) and the first Sharpe BRAIN returned."""
+    """Per family: live simulations BRAIN ran or rejected, and the first Sharpe BRAIN returned."""
     usage: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         if row.get("source") == "mock" or not row.get("family"):
             continue
         entry = usage.setdefault(str(row["family"]), {"simulations": 0, "root_sharpe": None, "root_candidate_id": None})
-        entry["simulations"] += 1
-        if entry["root_candidate_id"] is None:
-            metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
-            sharpe = _number(metrics.get("sharpe"))
-            if sharpe is not None:
-                entry["root_sharpe"] = sharpe
-                entry["root_candidate_id"] = row.get("candidate_id")
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        sharpe = _number(metrics.get("sharpe"))
+        if _spent_a_simulation(row, metrics):
+            entry["simulations"] += 1
+        if entry["root_candidate_id"] is None and sharpe is not None:
+            entry["root_sharpe"] = sharpe
+            entry["root_candidate_id"] = row.get("candidate_id")
     return usage
 
 
-def gate_summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+def _spent_a_simulation(row: Dict[str, Any], metrics: Dict[str, Any]) -> bool:
+    """A result with metrics, or an error BRAIN itself returned for the alpha. Login, connection, 5xx and
+    poll-timeout errors say nothing about the idea, so a BRAIN or network outage cannot use up a budget."""
+    if any(_number(metrics.get(name)) is not None for name in ("sharpe", "fitness")):
+        return True
+    if row.get("error_type") == "SimulationRejected":
+        return True
+    return _BRAIN_VERDICT.search(str(row.get("error") or "")) is not None
+
+
+def gate_summary(rows: Sequence[Dict[str, Any]], failed_rows: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
     """The gate's limits and blocklists, for ``research-brief``."""
-    invalid = known_invalid_tokens(rows)
+    invalid = known_invalid_tokens([*rows, *failed_rows])
     return {
         "family_simulation_budget": FAMILY_SIMULATION_BUDGET,
         "root_min_abs_sharpe": ROOT_MIN_ABS_SHARPE,
@@ -131,12 +168,14 @@ def check_candidates(
     decisions_path: Path,
     notes_dir: Path,
     fields_config: Optional[Path] = None,
+    failed_csv: Optional[Path] = None,
 ) -> List[str]:
     """Every reason the batch must not be simulated; an empty list means it may go."""
     rows, _skipped = read_decision_rows(decisions_path)
-    invalid = known_invalid_tokens(rows)
+    failed_rows = read_failed_rows(failed_csv) if failed_csv is not None else []
+    invalid = known_invalid_tokens([*rows, *failed_rows])
     usage = family_usage(rows)
-    windows = _allowed_windows(fields_config)
+    windows, decays = _allowed_windows(fields_config)
     reasons: List[str] = []
     batch_counts: Dict[str, int] = {}
     for candidate in candidates:
@@ -173,7 +212,8 @@ def check_candidates(
                 reasons.append(f"{label}: new family {family} {note_reason}")
         if windows:
             for operator, window in ts_windows(candidate.expression):
-                if window not in windows:
+                allowed = windows | {1} | (decays if operator == "ts_decay_linear" else set())
+                if window not in allowed:
                     reasons.append(
                         f"{label}: {operator} window {window} is not one of the coarse windows {sorted(windows)} "
                         "in config/fields.json; fine-tuned lookbacks overfit"
@@ -229,17 +269,24 @@ def _hypothesis_note_reason(path: Path) -> str:
     return ""
 
 
-def _allowed_windows(fields_config: Optional[Path]) -> set:
+def _allowed_windows(fields_config: Optional[Path]) -> Tuple[set, set]:
+    """``windows`` and ``decays`` from ``config/fields.json``; empty when the file is missing or unreadable,
+    which turns the window check off (the other checks still run)."""
     if fields_config is None or not fields_config.is_file():
-        return set()
+        return set(), set()
     try:
         payload = json.loads(fields_config.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return set(), set()
+    if not isinstance(payload, dict):
+        return set(), set()
+    return _int_set(payload.get("windows")), _int_set(payload.get("decays"))
+
+
+def _int_set(values: Any) -> set:
+    if not isinstance(values, list):
         return set()
-    windows = payload.get("windows") if isinstance(payload, dict) else None
-    if not isinstance(windows, list):
-        return set()
-    return {int(value) for value in windows if isinstance(value, int) and not isinstance(value, bool)}
+    return {int(value) for value in values if isinstance(value, int) and not isinstance(value, bool)}
 
 
 def _number(value: Any) -> Optional[float]:
