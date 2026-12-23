@@ -11,11 +11,13 @@ Runtime artifacts are intentionally ignored by git.
 | Passed alphas | `research/logs/passed_alphas.csv` | recorder |
 | Failed alphas | `research/logs/failed_alphas.csv` | recorder |
 | Validation reports | `research/logs/validation_reports.*` | validation command |
+| Robustness reports | `research/logs/robustness_reports.jsonl` | `robustness-check` command |
 | Final selection state | `research/state/latest_final_selection_report.json` | selection finalize |
 | Final selection history | `research/logs/final_selection_reports.jsonl` | selection finalize |
 | Submission tracker | `research/submissions/submitted_alphas.csv` | manual / submission workflow |
 | Correlation cache | `research/state/alpha_correlations.json` | `fetch-correlations` command |
 | Working notes | `research/notes/hypotheses.md` | researcher |
+| Family hypothesis notes | `research/notes/<family>_hypothesis.md` | researcher (required by the `simulate` research gate before a family's first simulation) |
 | Genetic algorithm runs | `research/ga/<run>/` | `ga-run` command |
 
 If a result should be shared, summarize it in `docs/` or place a sanitized miniature example under `research/examples/`.
@@ -45,7 +47,16 @@ If a result should be shared, summarize it in `docs/` or place a sanitized minia
 
 1. selecting the best representative inside each high-correlation variant cluster,
 2. rejecting winners whose expression fingerprint drifts away from the family/hypothesis economic meaning,
-3. rejecting winners that are highly similar to already submitted alphas in `research/submissions/submitted_alphas.csv`.
+3. rejecting winners that are highly similar to already submitted alphas in `research/submissions/submitted_alphas.csv`,
+4. rejecting winners whose newest live `pass` / `fail` report in `research/logs/robustness_reports.jsonl` has `verdict=fail` (`incomplete` reports are skipped) (`reject_reason` is `robustness_failed:<variant>=<sharpe ratio>,...`; an alpha without a report is not blocked).
+
+## Robustness Reports
+
+`python -m app robustness-check --candidate-id <id> [--result-id <alpha id>]` appends one JSON object per run to `research/logs/robustness_reports.jsonl`: `recorded_at`, `candidate_id`, `family`, `result_id`, `alpha_id` (the base alpha; `select-alphas` matches on `alpha_id` and `result_id`), `base_sharpe`, `base_settings` (`universe`, `neutralization`), `base_settings_from` (`brain_result` when taken from `metrics.raw.settings`, else `candidate_metadata`), `min_sharpe_ratio` (0.7), `variants` (per variant `name`, the changed `settings`, then `alpha_id`, `sharpe`, `fitness`, `turnover`, `sharpe_ratio`, or `error_type` / `error` / `rejected_by_brain` when the variant failed), `verdict` (`pass`; `fail` when the base Sharpe is not positive, a variant was rejected by BRAIN or kept less than 0.7 of the Sharpe; `incomplete` when a variant got no BRAIN verdict and nothing failed, which blocks nothing) and `source` (`live` / `mock`). Variant simulations are not written to the decisions log, family memory or the passed / failed CSVs.
+
+## Research Gate Inputs
+
+`simulate` reads, before submitting: the `error` text of non-mock rows in `experiment_decisions.jsonl` and `failed_alphas.csv` (BRAIN-rejected fields and operators, minus any name a non-mock row with a Sharpe or fitness used), the per-family count of live rows BRAIN ran or rejected (budget 8: rows with a Sharpe or fitness, `SimulationRejected`, `Simulation failed with status=error|fail|failed` or `Simulation submit failed: status=400|422`; login, 401 / 403 / 429, connection, 5xx, cancelled and poll-timeout errors do not count) and the first live row with a Sharpe (the family root), `research/notes/<family>_hypothesis.md` for a family with no counted row yet, and `windows` / `decays` in `config/fields.json`. Nothing new is written for the gate; see README "研究守門".
 
 Submitted alpha rows should include at least `alpha_id` and `expression`. When `research/state/alpha_correlations.json` holds a BRAIN self-correlation entry for a candidate, that platform number (threshold 0.7) is checked alongside the structural comparison against this CSV (threshold 0.85); either signal crossing its threshold blocks submission, platform first. The CSV also attaches the local record of the matching submitted alpha.
 

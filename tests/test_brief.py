@@ -163,6 +163,8 @@ def test_brief_on_empty_research_dir_reads_only(tmp_path):
     assert brief["recent_decisions"] == []
     assert brief["recent_families"] == []
     assert brief["research_notes"] == {"count": 0, "newest": []}
+    assert brief["research_gate"]["invalid_fields"] == []
+    assert brief["research_gate"]["family_simulation_budget"] == 8
     assert brief["correlation_cache"]["status"] == "missing"
     assert not research.exists()
 
@@ -327,6 +329,7 @@ def test_brief_lists_recently_tried_families_whatever_their_status(tmp_path):
         "last_recorded_at": "2026-12-01T00:06:00Z",
         "last_decision": "fix_validation_failure",
         "best": {"candidate_id": "asset_growth_a_2", "expression": "rank(-ts_delta(assets, 252) / assets)", "metrics": {"sharpe": 0.14, "fitness": 0.07, "turnover": 0.1}},
+        "budget_left": 5,
     }
     assert recent[2]["errors"] == 1 and recent[2]["best"] is None and recent[2]["status"] is None
 
@@ -356,3 +359,24 @@ def test_brief_caps_recent_families_and_notes_and_cuts_long_expressions(tmp_path
     assert brief["research_notes"]["count"] == MAX_NOTES_LISTED + 3
     assert len(brief["research_notes"]["newest"]) == MAX_NOTES_LISTED
     assert brief["research_notes"]["newest"][0] == f"note_{MAX_NOTES_LISTED + 2:03d}_stop.md"
+
+
+def test_brief_lists_fields_and_operators_brain_rejected(tmp_path):
+    research = tmp_path / "research"
+    _write_memory(research, {})
+    rejected = {
+        "recorded_at": "2026-12-07T01:23:00Z",
+        "candidate_id": "TGT_1",
+        "family": "target_upside",
+        "decision": "record_failure",
+        "source": "live",
+        "error": "Simulation failed with status=error payload={'status': 'ERROR', 'message': 'Attempted to use unknown variable \"target_price\"'}",
+    }
+    operator = dict(rejected, candidate_id="OP_1", error="payload={'message': 'Attempted to use inaccessible or unknown operator \"regression_neut\"'}")
+    mocked = dict(rejected, candidate_id="M_1", source="mock", error="unknown variable \"mock_field\"")
+    _write_csv(research / "logs" / "experiment_decisions.jsonl", [json.dumps(rejected), json.dumps(operator), json.dumps(mocked)])
+
+    gate = build_research_brief(research)["research_gate"]
+
+    assert gate["invalid_fields"] == ["target_price"]
+    assert gate["invalid_operators"] == ["regression_neut"]

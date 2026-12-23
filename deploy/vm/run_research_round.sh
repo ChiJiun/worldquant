@@ -391,7 +391,7 @@ rules="This is an unattended, scheduled run. Nobody can answer questions, so nev
 if you cannot proceed, stop and say why in your final message. \
 Run exactly one round of the workflow. A hook checks every tool call and blocks anything outside these rules: \
 the only shell command is '$PYTHON -m app <subcommand> ...' on one line from the repository root, with no quotes, pipes, cd or other shell syntax; \
-record-passed-alpha and init-data are not available; simulate runs once per round and needs '--limit 1'; \
+record-passed-alpha and init-data are not available; a round may run one simulate (with '--limit 1') or one robustness-check, not both; \
 fetch-correlations needs '--limit N' with N from 1 to 20. \
 Read only inside the repository and never .env. Give Grep a subdirectory or file as path, not the repository root, and no {} alternatives in Glob or Grep patterns. \
 The only files you may write are data/candidates.jsonl and Markdown files directly in research/notes/ (name made of letters, digits, _ and -, ending in .md; not CLAUDE.md). \

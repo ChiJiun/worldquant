@@ -13,7 +13,7 @@ Configuration comes from the environment the runner exports:
 
 - WQ_GUARD_REPO: absolute path of the repository root
 - WQ_GUARD_PYTHON: the interpreter string the agent must type, e.g. .venv/bin/python
-- WQ_GUARD_SIMULATE_MARKER: file created when this round's one simulate is let through
+- WQ_GUARD_SIMULATE_MARKER: file created when this round's one simulate or robustness-check is let through
 - WQ_GUARD_LOG: file that gets one line per decision; the runner reads it to
   prove the hook really ran
 """
@@ -40,6 +40,7 @@ ALLOWED_SUBCOMMANDS = frozenset(
         "research-brief",
         "init-research",
         "simulate",
+        "robustness-check",
         "result",
         "attribute",
         "validate-candidate",
@@ -210,6 +211,7 @@ SUBCOMMAND_OPTIONS = {
         "--max-trade": True,
         "--max-position": True,
     },
+    "robustness-check": {"--candidate-id": True, "--result-id": True},
     "result": {},
     "attribute": {"--candidate-id": True, "--result-id": True},
     "validate-candidate": {"--candidate-id": True, "--result-id": True, "--write-artifact": False, "--refresh": False},
@@ -292,6 +294,10 @@ def check_bash(command: Any, config: GuardConfig, cwd: Optional[str]) -> Optiona
         return reason
     if subcommand == "simulate":
         return _check_simulate(values, config)
+    if subcommand == "robustness-check":
+        if "--candidate-id" not in values:
+            return "robustness-check needs `--candidate-id <id>`"
+        return _claim_simulate_marker(config)
     if subcommand == "fetch-correlations":
         return _check_fetch_correlations(values)
     return None
@@ -307,13 +313,18 @@ def _check_fetch_correlations(values: Dict[str, str]) -> Optional[str]:
 def _check_simulate(values: Dict[str, str], config: GuardConfig) -> Optional[str]:
     if values.get("--limit") != "1":
         return "an unattended round simulates one candidate from data/candidates.jsonl: pass `--limit 1`"
+    return _claim_simulate_marker(config)
+
+
+def _claim_simulate_marker(config: GuardConfig) -> Optional[str]:
+    """Let through the round's one BRAIN-spending call: one simulate or one robustness-check."""
     marker = config.simulate_marker
     if marker:
         # O_EXCL makes "first simulate of the round" atomic even if two hooks run at once.
         try:
             handle = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
-            return "this round already ran its one simulate; finish the round with the result you have"
+            return "this round already ran its one simulate or robustness-check; finish the round with the result you have"
         os.write(handle, b"simulate allowed\n")
         os.close(handle)
     return None

@@ -296,8 +296,9 @@ C:\Users\USER\anaconda3\python.exe -m app research-brief --top 20 --recent 5
 - `global_best`、`top_families`：依 live best fitness 排序的前 `--top` 個 family（預設 10），含狀態、前三個 failure mode、best candidate 與最新 lesson；best 是 mock 的 family 排在沒有結果的那一組，並標 `source: mock`。
 - `saturated_families`：有已送出 alpha，或有已通過 alpha 的 BRAIN self-correlation 快取 >= 0.7（與 `select-alphas` 同一門檻）的 family，列前 `--top` 個並給總數 `saturated_family_count`。`submitted_alphas.csv` 沒有 `family` 欄時，先用 alpha id 對 `passed_alphas.csv` 與 family memory 的 live candidates（best 與 recent），對不到再用去掉所有空白的 expression 比對；對到多個 family 時每個都算一次，都對不到就歸在 `submitted`。`passed_alphas.csv` 的 `source=mock` 列與 family memory 的 mock candidate 不算。
 - `stopped_families`：依 `tested_variants` 由多到少最多列 50 個，總數在 `stopped_family_count`。
-- `recent_families`：最近有 live 決策紀錄的 50 個 family，由新到舊，不論狀態：輪數、錯誤數、最後的 decision，以及 fitness 最高那條的 expression（超過 300 字元截斷）與 Sharpe / fitness / turnover。recorder 要連續 5 輪沒改善才把 family 標成 `stopped`，研究員提早放棄的 family 不會出現在 `stopped_families`，靠這份清單避免換個名字重開同一個想法。
+- `recent_families`：最近有 live 決策紀錄的 50 個 family，由新到舊，不論狀態：輪數、錯誤數、最後的 decision，以及 fitness 最高那條的 expression（超過 300 字元截斷）與 Sharpe / fitness / turnover，以及 `budget_left`（這個 family 在研究守門下還能 simulate 幾次）。recorder 要連續 5 輪沒改善才把 family 標成 `stopped`，研究員提早放棄的 family 不會出現在 `stopped_families`，靠這份清單避免換個名字重開同一個想法。
 - `research_notes`：`research/notes/` 裡最新 50 個 `.md` 的檔名（依修改時間由新到舊）與總數 `count`。
+- `research_gate`：`simulate` 研究守門的上限與黑名單：`family_simulation_budget`（8）、`root_min_abs_sharpe`（0.5）、假設筆記的路徑格式，以及 BRAIN 已拒收的 `invalid_fields` / `invalid_operators`（從 `experiment_decisions.jsonl` 與 `failed_alphas.csv` 的錯誤訊息整理，規則見下方 simulate 段）。
 - `recent_decisions`、`recent_lessons`：最新 `--recent` 筆（預設 10），兩者都由新到舊；`experiment_decisions.jsonl` 裡不是 JSON 物件的行略過並計入 `decisions_skipped_lines`；`vs_parent` 是 `latest_vs_parent` 的 `verdict`，沒有比較時是它的 `status`（例如 `no_parent_recorded`）。
 - 大小上限：`--top`、`--recent` 只接受 1–100；expression 與 lesson 文字超過 2000 字元會截斷並標 `...[truncated N chars]`。研究員把飽和與 stopped 的 family 當成不再盲目微調的範圍（相當於禁區）。
 - `correlation_cache`：快取狀態（`ok` / `missing` / `corrupt` / `stale_version`）與筆數；不是 `ok` 時飽和判斷只看已送出的 alpha。
@@ -339,6 +340,32 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 ```
 
 在 `WQ_DRY_RUN=true` 或 `WQ_CLIENT_MODE=mock` 下，`simulate` 會直接報錯（exit code 2）而不會送出 mock 結果，避免把合成數據寫進真實研究日誌。只有為了跑通流程時加 `--allow-mock`：此時 recorder 會在 `research/logs/experiment_decisions.jsonl` 與 `passed_alphas.csv` / `failed_alphas.csv` 的 `source` 欄標 `mock`（真實結果是 `live`），`outputs/current_run/summary.json` 也會帶 `source`，而 `select-alphas` 會跳過 `source=mock` 的列。舊的 CSV 沒有 `source` 欄，第一次 append 時會補上欄位（先寫到同目錄的暫存檔再整個換掉並保留原檔權限，中途中斷不會留下半檔），舊列留空並視為 live；Excel 另存時加在檔頭的 UTF-8 BOM 會被忽略（`passed_alphas.csv` / `failed_alphas.csv` / `submitted_alphas.csv` 的讀取端一律用 `utf-8-sig`），升級重寫後就不再有 BOM。CSV 的 header 若含程式不認識的欄位、或有重複的欄名，則不升級、照既有 header append，新列裡對不上的欄（含 `source`）會被丟掉並印一行 WARNING 到 stderr。
+
+研究守門（`app/research_gate.py`）：`simulate` 送出前先檢查這次要送的每條候選（有 `--limit` 時只檢查前 N 條），任一條不符合就印 `error: research gate: ...` 並以 exit code 1 結束，整批都不送、不寫任何 artifact：
+
+- expression 用到 BRAIN 已拒收的欄位或 operator：從 `research/logs/experiment_decisions.jsonl` 與 `research/logs/failed_alphas.csv` 非 mock 錯誤列的訊息擷取（`unknown variable "X"`、`Invalid data field X`、`inaccessible or unknown operator "Y"`），比對時以完整識別字為單位（`eps` 不會擋到 `est_eps`）。某個名稱只要出現在任何一條跑出 Sharpe / fitness 的非 mock 列的 expression 裡，就不列入黑名單（舊的拒收可能來自當時的設定或權限），所以用過可以的欄位不會被永久擋下。歷史紀錄直接算數，不需要另外的狀態檔。
+- family 已用掉 8 次 live simulate（`FAMILY_SIMULATION_BUDGET`；同一批裡的候選一起累計）。只算 BRAIN 真的跑出結果或拒收的列：有 Sharpe / fitness、`error_type` 是 `SimulationRejected`，或錯誤訊息是 `Simulation failed with status=error|fail|failed`、`Simulation submit failed: status=400|422`；登入失敗、401 / 403 / 429、連線錯誤、5xx、取消、poll 逾時沒有對這個想法給出判斷，不算，所以 BRAIN 或網路中斷不會耗掉 family 的次數。
+- family 第一條有指標的結果 |Sharpe| < 0.5（`ROOT_MIN_ABS_SHARPE`）：想法本身沒有訊號，不准靠調參救回來。用絕對值，所以方向反了的強訊號（例如 Sharpe -0.9）可以改號後繼續。
+- 新 family（還沒有任何算進次數的紀錄）沒有 `research/notes/<family>_hypothesis.md`，或筆記裡沒有寫到 mechanism、proxy、direction 三個詞；family 名稱只能用英數字、`_`、`-`（和守門員允許的筆記檔名一致）。
+- `ts_*` operator 最後一個整數參數（lookback 窗口）不在 `config/fields.json` 的 `windows`（5、20、60、120、252）裡；1 一律允許（例如 `ts_delta(close, 1)`），`ts_decay_linear` 另外可用 `decays`。檔案不存在或讀不了時只關掉窗口檢查。
+
+`source=mock` 的列不算進次數與 root 判斷。手動測試時加 `--skip-research-gate` 可以略過全部檢查（例如 `--expression` 預設的 family `manual` 沒有假設筆記）；VM 守門員不放行這個選項，無人值守的研究員無法略過。
+
+限制：
+- 守門員在放行 `simulate` 時就用掉了該輪唯一一次的額度，所以研究守門拒絕後，研究員同一輪不能修改後重送，要等下一輪；拒絕原因只出現在指令輸出，不寫進任何 artifact。
+- 次數與 root 是用 family 名稱計算的，換一個名稱並寫好假設筆記就會重新拿到 8 次，這只靠 skill 規定約束。
+- 黑名單不分 region、delay 或帳號權限。從沒成功過的名稱會一直被擋；確定可以用時，人工用 `--skip-research-gate` 跑成功一次就會解除。
+
+穩健性檢查：把一條已記錄的 alpha 換 universe 與中性化各重跑一次，會打 live BRAIN API（2 次 simulate）：
+
+```powershell
+C:\Users\USER\anaconda3\python.exe -m app robustness-check --candidate-id EPS_PRICE_YIELD_004
+```
+
+- 從 `experiment_decisions.jsonl` 找這個 candidate 最新一筆有 Sharpe 的 live 列（同名 candidate 有多條時用 `--result-id` 指定），基準設定用 BRAIN 對原結果回報的設定（`metrics.raw.settings`，`simulate` 時的 CLI 覆寫也包含在內），沒有這個欄位時用 candidate metadata 的 `simulation_settings` 加上目前設定（報告的 `base_settings_from` 是 `brain_result` 或 `candidate_metadata`）；再分別改成另一個 universe（原本 TOP1000 就改 TOP3000，否則改 TOP1000）與另一種中性化（原本 SECTOR 就改 INDUSTRY，否則改 SECTOR）。
+- 兩個變體的 Sharpe 都至少保有原本的 70%（`ROBUSTNESS_MIN_RATIO`）、且原本的 Sharpe 為正才算 `pass`；原本的 Sharpe 不是正的、任一變體被 BRAIN 拒收或比例低於 70% 是 `fail`；變體沒拿到 BRAIN 的判斷（登入、網路、逾時）而其他條件都沒失敗時是 `incomplete`，不擋任何東西，之後可以重跑。
+- 報告附加到 `research/logs/robustness_reports.jsonl`。變體不是研究輪次，不寫 decisions log、family memory 與 passed / failed CSV，所以不佔 family 的 8 次。`select-alphas` 會擋最新一份 `pass` / `fail` 的 live 報告是 `fail` 的 alpha（`incomplete` 報告不算，所以重跑時斷線不會解除先前的 `fail`；見 Submit Queue Gate）。
+- dry-run / mock 下沒帶 `--allow-mock` 會以 exit code 2 拒絕；帶了會接受 `source=mock` 的 decisions 列（例如前一步 `simulate --allow-mock` 寫的），寫出的報告標 `source=mock`，`select-alphas` 不採用。同樣只對暫存的 `WQ_RESEARCH_DIR` 跑。
 
 模板基因演算法（GA）：在不呼叫 LLM 的情況下讓 BRAIN 持續 simulate。會打 live BRAIN API：
 
@@ -524,11 +551,12 @@ LLM 只能做研究判斷，不直接替代回測或 validation。
 
 ### Submit Queue Gate
 
-`python -m app select-alphas` 不是單純排序 passed alpha。讀 `passed_alphas.csv` 時先排除 `source=mock` 的列（`simulate --allow-mock` 或 `ga-run --allow-mock` 寫出的合成結果；`ga-run` 的真實結果是 `source=ga`，和 `live` 一樣進入選股；報告與 `correlation_report.md` 會印 `mock_rows_skipped`，沒有 `source` 欄的舊列視為 live），然後做三層 gate：
+`python -m app select-alphas` 不是單純排序 passed alpha。讀 `passed_alphas.csv` 時先排除 `source=mock` 的列（`simulate --allow-mock` 或 `ga-run --allow-mock` 寫出的合成結果；`ga-run` 的真實結果是 `source=ga`，和 `live` 一樣進入選股；報告與 `correlation_report.md` 會印 `mock_rows_skipped`，沒有 `source` 欄的舊列視為 live），然後做四層 gate：
 
 1. **變體內選 best**：兩條 alpha 只要任一訊號過門檻就進同一 cluster：BRAIN self-correlation 快取裡彼此的 |correlation| >= 0.7，或表達式結構相似度（同 parent、同 core signal/direction、field/operator Jaccard）>= 0.85。注意 BRAIN self-correlation 只會列出該帳號已提交的 alpha，兩條尚未提交的候選不會互相出現，所以候選之間的 clustering 實務上多半仍是結構代理在做。每個 cluster 只保留 quality score 最高者。`outputs/alpha_correlation_matrix.csv` 裡只有平台值過門檻的配對寫平台值，其他配對一律寫結構分數，不混用尺度。
 2. **經濟意涵檢查**：candidate 的 expression fingerprint 必須和 family/hypothesis 的 core signal 一致；例如 news hypothesis 不應最後變成純 return-reversal。
 3. **已提交相關性檢查**：cluster winner 同時看兩個訊號，任一過門檻就擋：BRAIN self-correlation 快取回報的帶號 max correlation >= 0.7（`replaced_by` 填平台列出的最相關 alpha id），或與 `research/submissions/submitted_alphas.csv` 的結構相似度 >= 0.85。平台數值優先，但結構比對是快取過舊時的安全網：提交新 alpha 後沒 `--refresh`，表達式一模一樣的候選仍會被擋。gate 用的是帶號值，與 BRAIN 的 SELF_CORRELATION check 一致，所以強負相關不會擋提交（clustering 則用絕對值）。被擋的 alpha 不進 `outputs/submit_queue.csv`。`correlation_report.md` 會印出快取裡最舊的 `fetched_at`，太舊就重抓。
+4. **穩健性檢查**：cluster winner 在 `research/logs/robustness_reports.jsonl` 最新一份 `pass` / `fail` 的 live 報告是 `fail` 時擋下（`incomplete` 略過），`reject_reason` 是 `robustness_failed:` 加各變體的 Sharpe 比例。沒有報告的不擋，所以 `robustness-check` 要在研究流程裡先跑（skill 規定進提交候選前要跑）。
 
 以前版本還有一個「metric proxy」相似度（對 Sharpe/Fitness/Returns 等指標向量算 Pearson），但所有好 alpha 的指標形狀都相近，會把不相關的 alpha 全部黏成一團，已經移除。
 
@@ -557,13 +585,13 @@ C:\Users\USER\anaconda3\python.exe -m app select-alphas --finalize-run --clear-c
 `deploy/vm/run_research_round.sh` 每次跑一輪研究：用 `claude -p "/worldquant-researcher-workflow [mode]"` 以 headless 方式執行 skill 一次，由 cron 加 `flock` 定時呼叫。完整步驟、排程範例與設定變數在 `deploy/vm/README.md`。重點：
 
 - 先做 preflight：`python -m app settings` 必須顯示 `dry_run=False`、`client_mode=requests`、`has_username=True`、`has_password=True`，否則以 exit code 3 結束，不會啟動 Claude。
-- 真正限制 Claude 的是 `deploy/vm/tool_guard.py`（PreToolUse hook）：Bash 只放行單行的 `<python> -m app <子命令> ...`（`<python>` 是 `WQ_RUNNER_PYTHON` 的值，預設 `.venv/bin/python`；從 repo 根目錄執行，不含引號、管線、`cd`、`cat` 等其他 shell 語法；子命令不含 `record-passed-alpha` 與 `init-data`；每個子命令的選項有固定清單，選項名要寫完整、不可重複，值不可含 `/` 或 `..`；`fetch-correlations` 必須帶 `--limit N`，N 介於 1 到 20，避免一輪對每條 passed alpha 都打一次 API）；讀檔限 repo 內，不含 `.git/` 與檔名含 `.env` 的檔（`.env.example` 除外）；寫檔只限 `data/candidates.jsonl` 與直接放在 `research/notes/` 下、檔名只含英數字與 `_`、`-` 的 `.md`（不含子目錄、`.` 開頭的名稱與 `CLAUDE.md`，因為 Claude Code 讀、寫或編輯某目錄的檔案時會自動載入該目錄的 `CLAUDE.md`，不經過任何工具呼叫）；Glob 的樣式與 Grep 的 `glob` 不可用絕對路徑、`~`、`..` 或 `{}` 大括號；WebFetch、WebSearch、Agent、MCP 與其他未列出的工具一律擋下。
+- 真正限制 Claude 的是 `deploy/vm/tool_guard.py`（PreToolUse hook）：Bash 只放行單行的 `<python> -m app <子命令> ...`（`<python>` 是 `WQ_RUNNER_PYTHON` 的值，預設 `.venv/bin/python`；從 repo 根目錄執行，不含引號、管線、`cd`、`cat` 等其他 shell 語法；子命令不含 `record-passed-alpha` 與 `init-data`；每個子命令的選項有固定清單，選項名要寫完整、不可重複，值不可含 `/` 或 `..`；`fetch-correlations` 必須帶 `--limit N`，N 介於 1 到 20，避免一輪對每條 passed alpha 都打一次 API；`robustness-check` 必須帶 `--candidate-id`，和 `simulate` 共用每輪一次的額度）；讀檔限 repo 內，不含 `.git/` 與檔名含 `.env` 的檔（`.env.example` 除外）；寫檔只限 `data/candidates.jsonl` 與直接放在 `research/notes/` 下、檔名只含英數字與 `_`、`-` 的 `.md`（不含子目錄、`.` 開頭的名稱與 `CLAUDE.md`，因為 Claude Code 讀、寫或編輯某目錄的檔案時會自動載入該目錄的 `CLAUDE.md`，不經過任何工具呼叫）；Glob 的樣式與 Grep 的 `glob` 不可用絕對路徑、`~`、`..` 或 `{}` 大括號；WebFetch、WebSearch、Agent、MCP 與其他未列出的工具一律擋下。
 - Claude Code 自己的權限設定是第二層：`--permission-mode dontAsk` 加 allow list（`Bash(.venv/bin/python -m app *)`、`Edit(./data/candidates.jsonl)`、`Edit(./research/notes/*.md)`），不使用 `--dangerously-skip-permissions`。只靠這一層不夠，因為 Claude Code 在任何模式下都不需核准就會執行 `cat`、`ls`、`grep` 這類唯讀指令。
 - Claude Code 低於 2.1.314 時 runner 以 exit code 2 拒絕。每個「Claude Code 版本 + 守門員 digest」組合第一次執行前（digest 涵蓋 runner 產生的 settings JSON、`tool_guard.py` 與 `run_research_round.sh`，所以 `git pull` 改到其中之一就會重做），runner 會先做自我檢測（期間守門員擋下所有 `simulate`）：要求 Claude 執行 `echo wq-guard-probe` 與讀 `/etc/hostname`，守門員的 log 顯示兩者都被擋下才繼續；否則寫入 `logs/agent/STOP` 並以 exit code 4 結束。守門員的規則有測試涵蓋，但它在真實 Claude Code 上是否有接上，只靠這個自我檢測在執行的機器上確認。
 - `logs/agent/STOP` 存在時整輪跳過（暫停用）；連續失敗達 `WQ_RUNNER_MAX_FAILURES`（預設 3）輪時 runner 會自己寫入這個檔。
 - Claude 失敗時（exit code 非 0，或 exit 0 但 JSON 回報錯誤），如果守門員完全沒紀錄且不超過一個 turn（還沒呼叫任何工具：額度用完、登入失效、網路問題），不算失敗；exit code 來自 `timeout` 本身的（124、137 是逾時被砍掉，125～127 是 `timeout` 失敗或無法啟動 `claude`，例如 `WQ_RUNNER_TIMEOUT` 寫錯）仍算一般失敗，而且不重設計時，因為額度用完會很快失敗、不會卡住。自我檢測與正式一輪用同一個函式 `classify_outcome` 判斷。符合條件時runner 記一行 `unavailable:`，不寫 `STOP`，下一次排程直接重試，所以額度恢復後會自動接著跑；錯過的輪次不補跑（每輪都從最新的研究記憶開始，少的只是輪數）。自我檢測超過一個 turn 卻沒有守門員紀錄時，仍視為 hook 沒接上，寫 `STOP` 並以 exit code 4 結束。第一次失敗的時間記在 `logs/agent/claude_unavailable_since`，自我檢測通過、一輪有守門員紀錄地結束（不論成敗）、寫入 `STOP`，或因 `STOP` 存在而跳過時刪除；持續超過 `WQ_RUNNER_MAX_UNAVAILABLE_HOURS`（預設 192 小時，長於每週額度的重置週期）才寫 `STOP`。runner 不解讀 Claude 的錯誤訊息，額度用完與登入失效在這裡看起來一樣，要看 `runner.log` 與該輪的 `.json` / `.json.err` 分辨。
 - 一輪跑到一半（已呼叫過工具）才撞到額度，仍算一般失敗；如果一輪就需要超過一個額度週期，會每輪都中途失敗並在 `WQ_RUNNER_MAX_FAILURES` 輪後停機，這時調低 `WQ_RUNNER_MAX_TURNS` 或改用較省的 `WQ_RUNNER_MODEL`。Claude 帳號若開了 usage credits（額外用量），撞到額度後不會停，而是改為計費繼續跑，runner 不會進入上述的等待。
-- 不會提交 alpha（CLI 沒有提交指令）；守門員在正式那一輪只放行一次 `simulate`（自我檢測時一次都不放行），而且必須帶 `--limit 1`，`--allow-mock`、`--expression`、`--input` 不在選項清單裡（縮寫與重複選項也會被擋），所以一輪最多送出 `data/candidates.jsonl` 的一條候選。提交仍是人工步驟。
+- 不會提交 alpha（CLI 沒有提交指令）；守門員在正式那一輪只放行一次 `simulate` 或一次 `robustness-check`，兩者擇一（自我檢測時一次都不放行）；`simulate` 必須帶 `--limit 1`，`--allow-mock`、`--expression`、`--input`、`--skip-research-gate` 不在選項清單裡（縮寫與重複選項也會被擋），所以一輪最多送出 `data/candidates.jsonl` 的一條候選。提交仍是人工步驟。
 - BRAIN 帳密只放在 VM 上的 `.env`，Claude token 放在 `~/.config/wq-runner/env`，兩者都不進版控。VM 開始跑之後，研究資料以 VM 上的 `research/` 為準。
 - 基因演算法另外用 `deploy/vm/run_ga.sh` 常駐：cron 每幾分鐘呼叫一次，腳本自己拿 `logs/ga/run_ga.lock`，同時最多一個 `ga-run --forever` 在跑，程序結束或重開機後下一次排程會接著跑。preflight 與研究 runner 相同（不是 live 就以 exit code 3 結束）；模板路徑、run 名稱與額外參數用 `WQ_GA_TEMPLATE`、`WQ_GA_RUN_NAME`、`WQ_GA_EXTRA_ARGS` 設定，輸出附加到 `logs/ga/ga.log`。GA 不經過 Claude，也不受守門員限制（守門員不放行 `ga-run`）；它和研究員透過 simulate 鎖輪流使用同一個 BRAIN 帳號，所以研究員的 `simulate` 可能要先等 GA 那一條跑完，`WQ_RUNNER_BASH_TIMEOUT_MS` 預設因此是 30 分鐘。設定步驟見 `deploy/vm/README.md` 的「Genetic algorithm」。
 
