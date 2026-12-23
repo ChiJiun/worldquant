@@ -40,12 +40,19 @@ FAMILY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 _FIELD_PATTERNS = (
     re.compile(r"unknown variable\s+\\?[\"']([A-Za-z_][A-Za-z0-9_]*)"),
-    re.compile(r"Invalid data field\s+\\?[\"']?([A-Za-z_][A-Za-z0-9_]*)"),
+    # BRAIN writes this one unquoted ("Invalid data field X."), so the name must end the message, a sentence
+    # or a quoted string; "Invalid data field in expression" does not blocklist "in".
+    re.compile(r"Invalid data field\s+\\?[\"']?([A-Za-z_][A-Za-z0-9_]*)(?=\.|\\?[\"']|$)"),
 )
 _OPERATOR_PATTERNS = (re.compile(r"unknown operator\s+\\?[\"']([A-Za-z_][A-Za-z0-9_]*)"),)
 _TS_CALL = re.compile(r"\b(ts_[A-Za-z0-9_]+)\s*\(")
 # Error texts of simulations BRAIN ran to a terminal ERROR/FAIL or refused at submit: these spent a try.
-_BRAIN_VERDICT = re.compile(r"Simulation failed with status=|Simulation submit failed: status=4\d\d")
+# Same split as the simulator and client: a terminal ERROR / FAIL poll (TERMINAL_REJECTED, not "cancelled")
+# or a 400 / 422 submit (REJECTED_SUBMIT_STATUSES; 401 / 403 / 429 / 5xx are not the alpha's fault).
+_BRAIN_VERDICT = re.compile(
+    r"Simulation failed with status=(?:error|fail|failed)\b|Simulation submit failed: status=(?:400|422)\b",
+    re.IGNORECASE,
+)
 
 
 def read_decision_rows(path: Path) -> Tuple[List[Dict[str, Any]], int]:

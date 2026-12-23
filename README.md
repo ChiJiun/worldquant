@@ -298,7 +298,7 @@ C:\Users\USER\anaconda3\python.exe -m app research-brief --top 20 --recent 5
 - `stopped_families`：依 `tested_variants` 由多到少最多列 50 個，總數在 `stopped_family_count`。
 - `recent_families`：最近有 live 決策紀錄的 50 個 family，由新到舊，不論狀態：輪數、錯誤數、最後的 decision，以及 fitness 最高那條的 expression（超過 300 字元截斷）與 Sharpe / fitness / turnover，以及 `budget_left`（這個 family 在研究守門下還能 simulate 幾次）。recorder 要連續 5 輪沒改善才把 family 標成 `stopped`，研究員提早放棄的 family 不會出現在 `stopped_families`，靠這份清單避免換個名字重開同一個想法。
 - `research_notes`：`research/notes/` 裡最新 50 個 `.md` 的檔名（依修改時間由新到舊）與總數 `count`。
-- `research_gate`：`simulate` 研究守門的上限與黑名單：`family_simulation_budget`（8）、`root_min_abs_sharpe`（0.5）、假設筆記的路徑格式，以及 BRAIN 已拒收的 `invalid_fields` / `invalid_operators`（從 `experiment_decisions.jsonl` 的錯誤訊息整理，規則見下方 simulate 段）。
+- `research_gate`：`simulate` 研究守門的上限與黑名單：`family_simulation_budget`（8）、`root_min_abs_sharpe`（0.5）、假設筆記的路徑格式，以及 BRAIN 已拒收的 `invalid_fields` / `invalid_operators`（從 `experiment_decisions.jsonl` 與 `failed_alphas.csv` 的錯誤訊息整理，規則見下方 simulate 段）。
 - `recent_decisions`、`recent_lessons`：最新 `--recent` 筆（預設 10），兩者都由新到舊；`experiment_decisions.jsonl` 裡不是 JSON 物件的行略過並計入 `decisions_skipped_lines`；`vs_parent` 是 `latest_vs_parent` 的 `verdict`，沒有比較時是它的 `status`（例如 `no_parent_recorded`）。
 - 大小上限：`--top`、`--recent` 只接受 1–100；expression 與 lesson 文字超過 2000 字元會截斷並標 `...[truncated N chars]`。研究員把飽和與 stopped 的 family 當成不再盲目微調的範圍（相當於禁區）。
 - `correlation_cache`：快取狀態（`ok` / `missing` / `corrupt` / `stale_version`）與筆數；不是 `ok` 時飽和判斷只看已送出的 alpha。
@@ -344,12 +344,17 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 研究守門（`app/research_gate.py`）：`simulate` 送出前先檢查這次要送的每條候選（有 `--limit` 時只檢查前 N 條），任一條不符合就印 `error: research gate: ...` 並以 exit code 1 結束，整批都不送、不寫任何 artifact：
 
 - expression 用到 BRAIN 已拒收的欄位或 operator：從 `research/logs/experiment_decisions.jsonl` 與 `research/logs/failed_alphas.csv` 非 mock 錯誤列的訊息擷取（`unknown variable "X"`、`Invalid data field X`、`inaccessible or unknown operator "Y"`），比對時以完整識別字為單位（`eps` 不會擋到 `est_eps`）。某個名稱只要出現在任何一條跑出 Sharpe / fitness 的非 mock 列的 expression 裡，就不列入黑名單（舊的拒收可能來自當時的設定或權限），所以用過可以的欄位不會被永久擋下。歷史紀錄直接算數，不需要另外的狀態檔。
-- family 已用掉 8 次 live simulate（`FAMILY_SIMULATION_BUDGET`；同一批裡的候選一起累計）。只算 BRAIN 真的跑出結果或拒收的列：有 Sharpe / fitness、`error_type` 是 `SimulationRejected`，或錯誤訊息是 `Simulation failed with status=...`、`Simulation submit failed: status=4xx`；登入失敗、連線錯誤、5xx、poll 逾時沒有對這個想法給出判斷，不算，所以 BRAIN 或網路中斷不會耗掉 family 的次數。
+- family 已用掉 8 次 live simulate（`FAMILY_SIMULATION_BUDGET`；同一批裡的候選一起累計）。只算 BRAIN 真的跑出結果或拒收的列：有 Sharpe / fitness、`error_type` 是 `SimulationRejected`，或錯誤訊息是 `Simulation failed with status=error|fail|failed`、`Simulation submit failed: status=400|422`；登入失敗、401 / 403 / 429、連線錯誤、5xx、取消、poll 逾時沒有對這個想法給出判斷，不算，所以 BRAIN 或網路中斷不會耗掉 family 的次數。
 - family 第一條有指標的結果 |Sharpe| < 0.5（`ROOT_MIN_ABS_SHARPE`）：想法本身沒有訊號，不准靠調參救回來。用絕對值，所以方向反了的強訊號（例如 Sharpe -0.9）可以改號後繼續。
 - 新 family（還沒有任何算進次數的紀錄）沒有 `research/notes/<family>_hypothesis.md`，或筆記裡沒有寫到 mechanism、proxy、direction 三個詞；family 名稱只能用英數字、`_`、`-`（和守門員允許的筆記檔名一致）。
 - `ts_*` operator 最後一個整數參數（lookback 窗口）不在 `config/fields.json` 的 `windows`（5、20、60、120、252）裡；1 一律允許（例如 `ts_delta(close, 1)`），`ts_decay_linear` 另外可用 `decays`。檔案不存在或讀不了時只關掉窗口檢查。
 
 `source=mock` 的列不算進次數與 root 判斷。手動測試時加 `--skip-research-gate` 可以略過全部檢查（例如 `--expression` 預設的 family `manual` 沒有假設筆記）；VM 守門員不放行這個選項，無人值守的研究員無法略過。
+
+限制：
+- 守門員在放行 `simulate` 時就用掉了該輪唯一一次的額度，所以研究守門拒絕後，研究員同一輪不能修改後重送，要等下一輪；拒絕原因只出現在指令輸出，不寫進任何 artifact。
+- 次數與 root 是用 family 名稱計算的，換一個名稱並寫好假設筆記就會重新拿到 8 次，這只靠 skill 規定約束。
+- 黑名單不分 region、delay 或帳號權限。從沒成功過的名稱會一直被擋；確定可以用時，人工用 `--skip-research-gate` 跑成功一次就會解除。
 
 穩健性檢查：把一條已記錄的 alpha 換 universe 與中性化各重跑一次，會打 live BRAIN API（2 次 simulate）：
 
@@ -359,7 +364,7 @@ C:\Users\USER\anaconda3\python.exe -m app robustness-check --candidate-id EPS_PR
 
 - 從 `experiment_decisions.jsonl` 找這個 candidate 最新一筆有 Sharpe 的 live 列（同名 candidate 有多條時用 `--result-id` 指定），基準設定用 BRAIN 對原結果回報的設定（`metrics.raw.settings`，`simulate` 時的 CLI 覆寫也包含在內），沒有這個欄位時用 candidate metadata 的 `simulation_settings` 加上目前設定（報告的 `base_settings_from` 是 `brain_result` 或 `candidate_metadata`）；再分別改成另一個 universe（原本 TOP1000 就改 TOP3000，否則改 TOP1000）與另一種中性化（原本 SECTOR 就改 INDUSTRY，否則改 SECTOR）。
 - 兩個變體的 Sharpe 都至少保有原本的 70%（`ROBUSTNESS_MIN_RATIO`）、且原本的 Sharpe 為正才算 `pass`；原本的 Sharpe 不是正的、任一變體被 BRAIN 拒收或比例低於 70% 是 `fail`；變體沒拿到 BRAIN 的判斷（登入、網路、逾時）而其他條件都沒失敗時是 `incomplete`，不擋任何東西，之後可以重跑。
-- 報告附加到 `research/logs/robustness_reports.jsonl`。變體不是研究輪次，不寫 decisions log、family memory 與 passed / failed CSV，所以不佔 family 的 8 次。`select-alphas` 會擋最新一份 live 報告是 `fail` 的 alpha（見 Submit Queue Gate）。
+- 報告附加到 `research/logs/robustness_reports.jsonl`。變體不是研究輪次，不寫 decisions log、family memory 與 passed / failed CSV，所以不佔 family 的 8 次。`select-alphas` 會擋最新一份 `pass` / `fail` 的 live 報告是 `fail` 的 alpha（`incomplete` 報告不算，所以重跑時斷線不會解除先前的 `fail`；見 Submit Queue Gate）。
 - dry-run / mock 下沒帶 `--allow-mock` 會以 exit code 2 拒絕；帶了會接受 `source=mock` 的 decisions 列（例如前一步 `simulate --allow-mock` 寫的），寫出的報告標 `source=mock`，`select-alphas` 不採用。同樣只對暫存的 `WQ_RESEARCH_DIR` 跑。
 
 模板基因演算法（GA）：在不呼叫 LLM 的情況下讓 BRAIN 持續 simulate。會打 live BRAIN API：
@@ -551,7 +556,7 @@ LLM 只能做研究判斷，不直接替代回測或 validation。
 1. **變體內選 best**：兩條 alpha 只要任一訊號過門檻就進同一 cluster：BRAIN self-correlation 快取裡彼此的 |correlation| >= 0.7，或表達式結構相似度（同 parent、同 core signal/direction、field/operator Jaccard）>= 0.85。注意 BRAIN self-correlation 只會列出該帳號已提交的 alpha，兩條尚未提交的候選不會互相出現，所以候選之間的 clustering 實務上多半仍是結構代理在做。每個 cluster 只保留 quality score 最高者。`outputs/alpha_correlation_matrix.csv` 裡只有平台值過門檻的配對寫平台值，其他配對一律寫結構分數，不混用尺度。
 2. **經濟意涵檢查**：candidate 的 expression fingerprint 必須和 family/hypothesis 的 core signal 一致；例如 news hypothesis 不應最後變成純 return-reversal。
 3. **已提交相關性檢查**：cluster winner 同時看兩個訊號，任一過門檻就擋：BRAIN self-correlation 快取回報的帶號 max correlation >= 0.7（`replaced_by` 填平台列出的最相關 alpha id），或與 `research/submissions/submitted_alphas.csv` 的結構相似度 >= 0.85。平台數值優先，但結構比對是快取過舊時的安全網：提交新 alpha 後沒 `--refresh`，表達式一模一樣的候選仍會被擋。gate 用的是帶號值，與 BRAIN 的 SELF_CORRELATION check 一致，所以強負相關不會擋提交（clustering 則用絕對值）。被擋的 alpha 不進 `outputs/submit_queue.csv`。`correlation_report.md` 會印出快取裡最舊的 `fetched_at`，太舊就重抓。
-4. **穩健性檢查**：cluster winner 在 `research/logs/robustness_reports.jsonl` 最新一份 live 報告是 `fail` 時擋下，`reject_reason` 是 `robustness_failed:` 加各變體的 Sharpe 比例。沒有報告的不擋，所以 `robustness-check` 要在研究流程裡先跑（skill 規定進提交候選前要跑）。
+4. **穩健性檢查**：cluster winner 在 `research/logs/robustness_reports.jsonl` 最新一份 `pass` / `fail` 的 live 報告是 `fail` 時擋下（`incomplete` 略過），`reject_reason` 是 `robustness_failed:` 加各變體的 Sharpe 比例。沒有報告的不擋，所以 `robustness-check` 要在研究流程裡先跑（skill 規定進提交候選前要跑）。
 
 以前版本還有一個「metric proxy」相似度（對 Sharpe/Fitness/Returns 等指標向量算 Pearson），但所有好 alpha 的指標形狀都相近，會把不相關的 alpha 全部黏成一團，已經移除。
 

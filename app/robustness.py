@@ -148,12 +148,15 @@ def _verdict(base_sharpe: float, variants: List[Dict[str, Any]]) -> str:
 
 
 def latest_robustness_verdicts(research_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """Newest live report per alpha id (``alpha_id`` and ``result_id`` both map to it)."""
+    """Newest live ``pass`` / ``fail`` report per alpha id (``alpha_id`` and ``result_id`` both map to it).
+
+    ``incomplete`` reports are skipped, so a re-run that lost its connection cannot lift an earlier ``fail``.
+    """
     path = research_paths(research_dir).robustness_reports
     verdicts: Dict[str, Dict[str, Any]] = {}
     rows, _skipped = read_decision_rows(path)
     for report in rows:
-        if report.get("source") == "mock":
+        if report.get("source") == "mock" or report.get("verdict") not in (PASS, FAIL):
             continue
         for key in {str(report.get("alpha_id") or ""), str(report.get("result_id") or "")}:
             if key:

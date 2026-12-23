@@ -107,6 +107,15 @@ def test_a_variant_without_a_brain_verdict_makes_the_report_incomplete(settings)
 
 
 
+def test_an_incomplete_report_does_not_lift_an_earlier_fail(tmp_path):
+    research, outputs = tmp_path / "research", tmp_path / "outputs"
+    _write_passed(research, "alphaEPS4")
+    _report(research, "fail")
+    _report(research, "incomplete")
+    run_selection_pipeline(research, outputs)
+    assert _queue_ids(outputs) == []
+
+
 def test_an_incomplete_live_report_blocks_nothing(tmp_path):
     research, outputs = tmp_path / "research", tmp_path / "outputs"
     _write_passed(research, "alphaEPS4")

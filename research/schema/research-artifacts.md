@@ -48,7 +48,7 @@ If a result should be shared, summarize it in `docs/` or place a sanitized minia
 1. selecting the best representative inside each high-correlation variant cluster,
 2. rejecting winners whose expression fingerprint drifts away from the family/hypothesis economic meaning,
 3. rejecting winners that are highly similar to already submitted alphas in `research/submissions/submitted_alphas.csv`,
-4. rejecting winners whose newest live report in `research/logs/robustness_reports.jsonl` has `verdict=fail` (`reject_reason` is `robustness_failed:<variant>=<sharpe ratio>,...`; an alpha without a report is not blocked).
+4. rejecting winners whose newest live `pass` / `fail` report in `research/logs/robustness_reports.jsonl` has `verdict=fail` (`incomplete` reports are skipped) (`reject_reason` is `robustness_failed:<variant>=<sharpe ratio>,...`; an alpha without a report is not blocked).
 
 ## Robustness Reports
 
@@ -56,7 +56,7 @@ If a result should be shared, summarize it in `docs/` or place a sanitized minia
 
 ## Research Gate Inputs
 
-`simulate` reads, before submitting: the `error` text of non-mock rows in `experiment_decisions.jsonl` and `failed_alphas.csv` (BRAIN-rejected fields and operators, minus any name a non-mock row with a Sharpe or fitness used), the per-family count of live rows BRAIN ran or rejected (budget 8; login, connection, 5xx and poll-timeout errors do not count) and the first live row with a Sharpe (the family root), `research/notes/<family>_hypothesis.md` for a family with no counted row yet, and `windows` / `decays` in `config/fields.json`. Nothing new is written for the gate; see README "研究守門".
+`simulate` reads, before submitting: the `error` text of non-mock rows in `experiment_decisions.jsonl` and `failed_alphas.csv` (BRAIN-rejected fields and operators, minus any name a non-mock row with a Sharpe or fitness used), the per-family count of live rows BRAIN ran or rejected (budget 8: rows with a Sharpe or fitness, `SimulationRejected`, `Simulation failed with status=error|fail|failed` or `Simulation submit failed: status=400|422`; login, 401 / 403 / 429, connection, 5xx, cancelled and poll-timeout errors do not count) and the first live row with a Sharpe (the family root), `research/notes/<family>_hypothesis.md` for a family with no counted row yet, and `windows` / `decays` in `config/fields.json`. Nothing new is written for the gate; see README "研究守門".
 
 Submitted alpha rows should include at least `alpha_id` and `expression`. When `research/state/alpha_correlations.json` holds a BRAIN self-correlation entry for a candidate, that platform number (threshold 0.7) is checked alongside the structural comparison against this CSV (threshold 0.85); either signal crossing its threshold blocks submission, platform first. The CSV also attaches the local record of the matching submitted alpha.
 
