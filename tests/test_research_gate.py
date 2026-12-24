@@ -205,6 +205,12 @@ def test_ts_windows_takes_the_first_integer_after_the_input():
     assert ts_windows("ts_rank(close, 10, constant=0)") == [("ts_rank", 10)]
     assert ts_windows("ts_mean(close, 10.0)") == [("ts_mean", 10)]
     assert ts_windows("ts_rank(close, lookback)") == []
+    assert ts_windows("ts_regression(returns, close, d, 0, rettype=2)") == []
+    assert ts_windows("ts_regression(returns, close, lookback, 0, 2)") == []
+    assert ts_windows("ts_moment(close, d, 3)") == []
+    assert ts_windows("ts_target_tvr_decay(close, 0, 1, 0.1)") == []
+    assert ts_windows("ts_triple_corr(a, b, c, 20)") == [("ts_triple_corr", 20)]
+    assert ts_windows("ts_moment(close, 40.5, 5)") == [("ts_moment", 40.5)]
 
 
 def test_extra_integer_arguments_are_not_mistaken_for_windows(tmp_path):

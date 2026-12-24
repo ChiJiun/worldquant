@@ -347,7 +347,7 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 - family 已用掉 8 次 live simulate（`FAMILY_SIMULATION_BUDGET`；同一批裡的候選一起累計）。只算 BRAIN 真的跑出結果或拒收的列：有 Sharpe / fitness、`error_type` 是 `SimulationRejected`，或錯誤訊息是 `Simulation failed with status=error|fail|failed`、`Simulation submit failed: status=400|422`；登入失敗、401 / 403 / 429、連線錯誤、5xx、取消、poll 逾時沒有對這個想法給出判斷，不算，所以 BRAIN 或網路中斷不會耗掉 family 的次數。
 - family 第一條有指標的結果 |Sharpe| < 0.5（`ROOT_MIN_ABS_SHARPE`）：想法本身沒有訊號，不准靠調參救回來。用絕對值，所以方向反了的強訊號（例如 Sharpe -0.9）可以改號後繼續。
 - 新 family（還沒有任何算進次數的紀錄）沒有 `research/notes/<family>_hypothesis.md`，或筆記裡沒有寫到 mechanism、proxy、direction 三個詞；family 名稱只能用英數字、`_`、`-`（和守門員允許的筆記檔名一致）。
-- `ts_*` operator 的 lookback 窗口（輸入之後第一個整數位置參數，例如 `ts_rank(x, 20)`、`ts_corr(x, y, 20)`、`ts_regression(y, x, 20, 0, 2)` 的 20；`20.0` 視為 20，keyword 參數不算）不在 `config/fields.json` 的 `windows`（5、20、60、120、252）裡；1 一律允許（例如 `ts_delta(close, 1)`），`ts_decay_linear` 另外可用 `decays`。檔案不存在或讀不了時只關掉窗口檢查。
+- `ts_*` operator 的 lookback 窗口（第二個位置參數，多輸入的 `ts_corr` / `ts_covariance` / `ts_regression` 等是第三個、`ts_triple_corr` 是第四個，例如 `ts_rank(x, 20)`、`ts_corr(x, y, 20)`、`ts_regression(y, x, 20, 0, 2)` 的 20；keyword 參數不算位置參數，`20.0` 視為 20；那一格是變數或運算式時不檢查，`ts_target_tvr_*` 不檢查）不在 `config/fields.json` 的 `windows`（5、20、60、120、252）裡；1 一律允許（例如 `ts_delta(close, 1)`），`ts_decay_linear` 另外可用 `decays`。檔案不存在或讀不了時只關掉窗口檢查。
 
 `source=mock` 的列不算進次數與 root 判斷。手動測試時加 `--skip-research-gate` 可以略過全部檢查（例如 `--expression` 預設的 family `manual` 沒有假設筆記）；VM 守門員不放行這個選項，無人值守的研究員無法略過。
 
