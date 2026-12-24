@@ -229,15 +229,19 @@ def check_candidates(
 
 
 def ts_windows(expression: str) -> List[Tuple[str, int]]:
-    """``(operator, window)`` for every ``ts_*`` call whose last top-level argument is an integer."""
+    """``(operator, window)`` for every ``ts_*`` call: the window is the first integer among the positional
+    arguments after the input (``ts_rank(x, 20)``, ``ts_corr(x, y, 20)``, ``ts_regression(y, x, 20, 0, 2)``,
+    ``ts_moment(x, 20, 3)``). ``20.0`` counts as 20; keyword arguments (``constant=0``) are skipped."""
     found: List[Tuple[str, int]] = []
     for match in _TS_CALL.finditer(expression):
-        args = _call_arguments(expression, match.end())
-        if len(args) < 2:
-            continue
-        last = args[-1].strip()
-        if re.fullmatch(r"\d+", last):
-            found.append((match.group(1), int(last)))
+        for arg in _call_arguments(expression, match.end())[1:]:
+            value = arg.strip()
+            if "=" in value:
+                continue
+            number = re.fullmatch(r"(\d+)(?:\.0*)?", value)
+            if number:
+                found.append((match.group(1), int(number.group(1))))
+                break
     return found
 
 

@@ -755,12 +755,12 @@ def _write_recommendations(
         lines.extend([
             "No alpha passed all submit queue gates.",
             "",
-            "The candidate may still appear in `outputs/best_alphas.csv`, but it was blocked by economic-meaning or submitted-correlation checks.",
+            "The candidate may still appear in `outputs/best_alphas.csv`, but it was blocked by economic-meaning, robustness or submitted-correlation checks.",
             "",
         ])
         blocked = [
             record for record in rejected
-            if record.status in {"rejected_submitted_corr", "rejected_economic_meaning"}
+            if record.status in {"rejected_submitted_corr", "rejected_economic_meaning", "rejected_robustness"}
         ]
         if blocked:
             lines.extend(["## Blocked Best Candidates", ""])
@@ -965,11 +965,11 @@ def _append_jsonl(path: Path, rows: Iterable[Dict[str, Any]]) -> None:
 def build_final_selection_state(report: Dict[str, Any], queue: List[AlphaRecord], rejected: List[AlphaRecord]) -> Dict[str, Any]:
     blocked = [
         record for record in rejected
-        if record.status in {"rejected_submitted_corr", "rejected_economic_meaning"}
+        if record.status in {"rejected_submitted_corr", "rejected_economic_meaning", "rejected_robustness"}
     ]
     next_action = {
         "type": "submit_alpha" if queue else "continue_research",
-        "reason": "Submit the top queue entry." if queue else "No alpha passed the final submitted-correlation and economic-meaning gates.",
+        "reason": "Submit the top queue entry." if queue else "No alpha passed the final submitted-correlation, economic-meaning and robustness gates.",
     }
     return {
         "recorded_at": utc_now_iso(),

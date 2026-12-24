@@ -193,9 +193,27 @@ def test_ts_window_outside_the_coarse_grid_is_blocked(tmp_path):
     assert len(reasons) == 1 and "ts_rank window 40" in reasons[0]
 
 
-def test_ts_windows_reads_the_last_top_level_argument_of_nested_calls():
+def test_ts_windows_reads_the_window_argument_of_nested_calls():
     expression = "group_neutralize(ts_zscore(ts_delta(est_eps, 5) / close, 252), industry) + ts_mean(close, x)"
     assert ts_windows(expression) == [("ts_zscore", 252), ("ts_delta", 5)]
+
+
+def test_ts_windows_takes_the_first_integer_after_the_input():
+    assert ts_windows("ts_regression(returns, close, 20, 0, 2)") == [("ts_regression", 20)]
+    assert ts_windows("ts_moment(close, 20, 3)") == [("ts_moment", 20)]
+    assert ts_windows("ts_corr(close, volume, 60)") == [("ts_corr", 60)]
+    assert ts_windows("ts_rank(close, 10, constant=0)") == [("ts_rank", 10)]
+    assert ts_windows("ts_mean(close, 10.0)") == [("ts_mean", 10)]
+    assert ts_windows("ts_rank(close, lookback)") == []
+
+
+def test_extra_integer_arguments_are_not_mistaken_for_windows(tmp_path):
+    rows = [_row("fam", 1)]
+    ok = AlphaCandidate("rank(ts_regression(returns, close, 20, 0, 2)) + ts_moment(close, 60, 3)", "C", "fam")
+    assert _check(tmp_path / "ok", rows, [ok]) == []
+    sneaky = AlphaCandidate("ts_rank(close, 10, constant=0) + ts_mean(close, 40.0)", "D", "fam")
+    reasons = _check(tmp_path / "sneaky", rows, [sneaky])
+    assert len(reasons) == 2 and "ts_rank window 10" in reasons[0] and "ts_mean window 40" in reasons[1]
 
 
 def test_simulate_cli_refuses_a_gated_batch_before_sending_anything(settings, monkeypatch, capsys):
