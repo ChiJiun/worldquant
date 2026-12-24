@@ -240,6 +240,8 @@ _WINDOW_POSITION = {
     "ts_triple_corr": 3,
 }
 _NO_WINDOW = re.compile(r"ts_target_tvr_")
+# ``name=value`` at the start of an argument; ``a >= b`` or ``close == open`` stay positional.
+_KEYWORD_ARGUMENT = re.compile(r"\s*[A-Za-z_]\w*\s*=(?!=)")
 
 
 def ts_windows(expression: str) -> List[Tuple[str, float]]:
@@ -253,7 +255,9 @@ def ts_windows(expression: str) -> List[Tuple[str, float]]:
         operator = match.group(1)
         if _NO_WINDOW.match(operator):
             continue
-        positional = [arg.strip() for arg in _call_arguments(expression, match.end()) if "=" not in arg]
+        positional = [
+            arg.strip() for arg in _call_arguments(expression, match.end()) if not _KEYWORD_ARGUMENT.match(arg)
+        ]
         position = _WINDOW_POSITION.get(operator, 1)
         if position >= len(positional):
             continue
