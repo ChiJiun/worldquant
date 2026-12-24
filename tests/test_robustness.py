@@ -179,11 +179,15 @@ def test_select_alphas_rejects_an_alpha_whose_latest_robustness_check_failed(tmp
     _report(research, "pass")
     _report(research, "fail")
 
-    run_selection_pipeline(research, outputs)
+    run_selection_pipeline(research, outputs, finalize=True)
 
     assert _queue_ids(outputs) == []
     rejected = (outputs / "rejected_high_corr_alphas.csv").read_text(encoding="utf-8")
     assert "robustness_failed:universe=0.4" in rejected
+    final = json.loads((research / "state" / "latest_final_selection_report.json").read_text(encoding="utf-8"))
+    assert [row["alpha_id"] for row in final["blocked_best_candidates"]] == ["alphaEPS4"]
+    recommendations = (outputs / "final_alpha_recommendations.md").read_text(encoding="utf-8")
+    assert "rejected_robustness" in recommendations and "robustness_failed:universe=0.4" in recommendations
 
 
 def test_select_alphas_keeps_alphas_without_a_report_or_with_a_newer_pass_or_only_mock_fails(tmp_path):

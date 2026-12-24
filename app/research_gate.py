@@ -228,16 +228,42 @@ def check_candidates(
     return reasons
 
 
-def ts_windows(expression: str) -> List[Tuple[str, int]]:
-    """``(operator, window)`` for every ``ts_*`` call whose last top-level argument is an integer."""
-    found: List[Tuple[str, int]] = []
+# Position of the lookback among the positional arguments (default 1: ``ts_rank(x, 20)``). Operators
+# with more than one input take it later; ``ts_target_tvr_*`` have no lookback and are not checked.
+_WINDOW_POSITION = {
+    "ts_corr": 2,
+    "ts_correlation": 2,
+    "ts_covariance": 2,
+    "ts_regression": 2,
+    "ts_co_kurtosis": 2,
+    "ts_co_skewness": 2,
+    "ts_triple_corr": 3,
+}
+_NO_WINDOW = re.compile(r"ts_target_tvr_")
+# ``name=value`` at the start of an argument; ``a >= b`` or ``close == open`` stay positional.
+_KEYWORD_ARGUMENT = re.compile(r"\s*[A-Za-z_]\w*\s*=(?!=)")
+
+
+def ts_windows(expression: str) -> List[Tuple[str, float]]:
+    """``(operator, window)`` for every ``ts_*`` call whose lookback slot holds a number literal: the second
+    positional argument (``ts_rank(x, 20)``, ``ts_moment(x, 20, 3)``), or the third / fourth for multi-input
+    operators (``ts_corr(x, y, 20)``, ``ts_regression(y, x, 20, 0, 2)``). Keyword arguments are not
+    positional; ``20.0`` reads as 20 and ``40.5`` as 40.5. A variable or expression in that slot is not
+    checked."""
+    found: List[Tuple[str, float]] = []
     for match in _TS_CALL.finditer(expression):
-        args = _call_arguments(expression, match.end())
-        if len(args) < 2:
+        operator = match.group(1)
+        if _NO_WINDOW.match(operator):
             continue
-        last = args[-1].strip()
-        if re.fullmatch(r"\d+", last):
-            found.append((match.group(1), int(last)))
+        positional = [
+            arg.strip() for arg in _call_arguments(expression, match.end()) if not _KEYWORD_ARGUMENT.match(arg)
+        ]
+        position = _WINDOW_POSITION.get(operator, 1)
+        if position >= len(positional):
+            continue
+        if re.fullmatch(r"\d+(?:\.\d*)?", positional[position]):
+            value = float(positional[position])
+            found.append((operator, int(value) if value.is_integer() else value))
     return found
 
 
