@@ -341,7 +341,8 @@ def test_brief_caps_recent_families_and_notes_and_cuts_long_expressions(tmp_path
 
     research = tmp_path / "research"
     _write_memory(research, {})
-    rows = [_decision(index, f"f{index}", 0.1, expression="x" * (RECENT_FAMILY_TEXT + 5)) for index in range(MAX_RECENT_FAMILIES + 5)]
+    rows = [_decision(index, f"f{index}", 0.1) for index in range(MAX_RECENT_FAMILIES + 4)]
+    rows.append(_decision(MAX_RECENT_FAMILIES + 4, f"f{MAX_RECENT_FAMILIES + 4}", 0.1, expression="x" * (RECENT_FAMILY_TEXT + 5)))
     _write_csv(research / "logs" / "experiment_decisions.jsonl", rows)
     notes = research / "notes"
     notes.mkdir(parents=True)
@@ -380,3 +381,38 @@ def test_brief_lists_fields_and_operators_brain_rejected(tmp_path):
 
     assert gate["invalid_fields"] == ["target_price"]
     assert gate["invalid_operators"] == ["regression_neut"]
+
+
+def test_brief_fits_the_character_budget_by_cutting_oldest_entries_first(tmp_path):
+    from app.brief import MAX_BRIEF_CHARS, render_brief
+
+    research = tmp_path / "research"
+    _write_memory(research, {})
+    rows = [_decision(index, f"family_{index:03d}", 0.1, expression="rank(close) * " + "x" * 280) for index in range(80)]
+    _write_csv(research / "logs" / "experiment_decisions.jsonl", rows)
+
+    brief = build_research_brief(research, recent=100)
+
+    assert len(render_brief(brief)) <= MAX_BRIEF_CHARS
+    truncated = brief["truncated"]
+    assert truncated["recent_families_expressions_dropped"] is True and truncated["over_budget"] is False
+    recent = brief["recent_families"]
+    assert recent[0]["family"] == "family_079" and "expression" not in recent[0]["best"]
+    assert len(recent) + truncated.get("recent_families", 0) == 50
+    # any cut of recent_decisions is from the oldest end
+    assert brief["recent_decisions"][0]["candidate_id"] == "family_079_79"
+
+
+def test_small_brief_is_not_truncated(tmp_path):
+    research = tmp_path / "research"
+    _write_memory(research, {})
+    assert "truncated" not in build_research_brief(research)
+
+
+def test_fit_brief_respects_minimums_and_reports_over_budget():
+    from app.brief import fit_brief
+
+    brief = {"recent_families": [{"family": f"f{i}", "best": {"expression": "y" * 50}} for i in range(30)], "blob": "z" * 3000}
+    fitted = fit_brief(brief, max_chars=1000)
+    assert len(fitted["recent_families"]) == 5
+    assert fitted["truncated"]["recent_families"] == 25 and fitted["truncated"]["over_budget"] is True

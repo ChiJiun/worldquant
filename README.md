@@ -291,7 +291,9 @@ C:\Users\USER\anaconda3\python.exe -m app research-brief
 C:\Users\USER\anaconda3\python.exe -m app research-brief --top 20 --recent 5
 ```
 
-輸出一份有上限的 JSON，取代整份讀 `family_memory.json` 與 `experiment_decisions.jsonl`（研究跑久了會到 MB 等級）：
+輸出一份有上限的 compact JSON（單行、key 排序），取代整份讀 `family_memory.json` 與 `experiment_decisions.jsonl`（研究跑久了會到 MB 等級）：
+
+- 整份輸出不超過 20,000 字元（`MAX_BRIEF_CHARS`）。Claude Code 預設會把超過約 30,000 字元的 Bash 輸出存成 repo 外的檔案、只給模型預覽（[官方文件](https://code.claude.com/docs/en/tools-reference.md)），VM 守門員不讓研究員讀那個檔案，所以太長的 brief 等於沒讀到。超過時依序裁切：先拿掉 `recent_families` 的 expression，再從最舊的一端刪 `recent_families`（留 20）、`research_notes.newest`（留 10）、`stopped_families`（留 10）、`recent_lessons`、`recent_decisions`、`saturated_families`、`top_families`（各留 3）、`recent_families`（留 5）；刪了什麼記在 `truncated`（各段刪掉的筆數，`over_budget` 表示裁到底仍超過）。沒超過時不會有 `truncated`。
 
 - `global_best`、`top_families`：依 live best fitness 排序的前 `--top` 個 family（預設 10），含狀態、前三個 failure mode、best candidate 與最新 lesson；best 是 mock 的 family 排在沒有結果的那一組，並標 `source: mock`。
 - `saturated_families`：有已送出 alpha，或有已通過 alpha 的 BRAIN self-correlation 快取 >= 0.7（與 `select-alphas` 同一門檻）的 family，列前 `--top` 個並給總數 `saturated_family_count`。`submitted_alphas.csv` 沒有 `family` 欄時，先用 alpha id 對 `passed_alphas.csv` 與 family memory 的 live candidates（best 與 recent），對不到再用去掉所有空白的 expression 比對；對到多個 family 時每個都算一次，都對不到就歸在 `submitted`。`passed_alphas.csv` 的 `source=mock` 列與 family memory 的 mock candidate 不算。
