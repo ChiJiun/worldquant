@@ -12,7 +12,7 @@ from app.selection import run_selection_pipeline
 
 
 class SettingsAwareMock(MockBrainClient):
-    """Mock whose Sharpe depends on the universe / neutralization override of the candidate."""
+    """Mock whose Sharpe depends on the universe override; ``("testPeriod", ...)`` sets the test-period Sharpe."""
 
     def __init__(self, sharpe_by_setting):
         super().__init__()
@@ -24,7 +24,9 @@ class SettingsAwareMock(MockBrainClient):
         override = candidate.metadata.get("simulation_settings", {})
         self.submitted.append(override)
         for key, value in override.items():
-            if (key, value) in self.sharpe_by_setting:
+            if (key, value) in self.sharpe_by_setting and key == "testPeriod":
+                self.results[handle.simulation_id].raw["test"]["sharpe"] = self.sharpe_by_setting[(key, value)]
+            elif (key, value) in self.sharpe_by_setting:
                 self.results[handle.simulation_id].sharpe = self.sharpe_by_setting[(key, value)]
         # Distinct ids per variant: the base mock keys results by expression only.
         new_id = f"{handle.simulation_id}-{len(self.submitted)}"
@@ -53,23 +55,24 @@ def _write_decision(research_dir: Path, **overrides):
         handle.write(json.dumps(row) + "\n")
 
 
-def test_variants_change_universe_and_neutralization_away_from_the_base():
+def test_variants_change_universe_and_hold_out_the_recent_year():
     names = robustness_variants({"universe": "TOP3000", "neutralization": "INDUSTRY"})
-    assert [v["settings"] for v in names] == [{"universe": "TOP1000"}, {"neutralization": "SECTOR"}]
+    assert [v["settings"] for v in names] == [{"universe": "TOP1000"}, {"testPeriod": "P1Y"}]
+    assert names[1]["stats"] == "test"
     flipped = robustness_variants({"universe": "TOP1000", "neutralization": "SECTOR"})
-    assert [v["settings"] for v in flipped] == [{"universe": "TOP3000"}, {"neutralization": "INDUSTRY"}]
+    assert [v["settings"] for v in flipped] == [{"universe": "TOP3000"}, {"testPeriod": "P1Y"}]
 
 
 def test_robustness_passes_when_every_variant_keeps_most_of_the_sharpe(settings):
     _write_decision(settings.research_dir)
-    client = SettingsAwareMock({("universe", "TOP1000"): 1.6, ("neutralization", "SECTOR"): 1.5})
+    client = SettingsAwareMock({("universe", "TOP1000"): 1.6, ("testPeriod", "P1Y"): 1.5})
 
     report = run_robustness_check(settings, client, "EPS_4")
 
     assert report["verdict"] == "pass"
     assert [v["sharpe_ratio"] for v in report["variants"]] == [0.8, 0.75]
     # The candidate's own settings carry over; only the tested setting changes.
-    assert client.submitted == [{"decay": 5, "universe": "TOP1000"}, {"decay": 5, "neutralization": "SECTOR"}]
+    assert client.submitted == [{"decay": 5, "universe": "TOP1000"}, {"decay": 5, "testPeriod": "P1Y"}]
     saved = json.loads((settings.research_dir / "logs" / "robustness_reports.jsonl").read_text(encoding="utf-8"))
     assert saved["alpha_id"] == "alphaEPS4" and saved["source"] == "mock"
     decisions = (settings.research_dir / "logs" / "experiment_decisions.jsonl").read_text(encoding="utf-8").splitlines()
@@ -78,7 +81,7 @@ def test_robustness_passes_when_every_variant_keeps_most_of_the_sharpe(settings)
 
 def test_robustness_fails_when_one_variant_loses_too_much(settings):
     _write_decision(settings.research_dir)
-    client = SettingsAwareMock({("universe", "TOP1000"): 0.9, ("neutralization", "SECTOR"): 1.9})
+    client = SettingsAwareMock({("universe", "TOP1000"): 0.9, ("testPeriod", "P1Y"): 1.9})
     assert run_robustness_check(settings, client, "EPS_4")["verdict"] == "fail"
 
 
@@ -105,6 +108,37 @@ def test_a_variant_without_a_brain_verdict_makes_the_report_incomplete(settings)
     assert report["verdict"] == "incomplete"
     assert report["variants"][0]["rejected_by_brain"] is False
 
+
+
+def test_robustness_fails_when_the_recent_year_loses_too_much(settings):
+    _write_decision(settings.research_dir)
+    client = SettingsAwareMock({("universe", "TOP1000"): 1.9, ("testPeriod", "P1Y"): 1.0})
+    report = run_robustness_check(settings, client, "EPS_4")
+    assert report["verdict"] == "fail"
+    assert report["variants"][1]["name"] == "recent_year" and report["variants"][1]["sharpe_ratio"] == 0.5
+
+
+def test_a_recent_year_variant_without_a_test_block_makes_the_report_incomplete(settings):
+    _write_decision(settings.research_dir)
+
+    class NoTestBlock(SettingsAwareMock):
+        def fetch_result(self, result_id):
+            metrics = super().fetch_result(result_id)
+            metrics.raw.pop("test", None)
+            return metrics
+
+    report = run_robustness_check(settings, NoTestBlock({("universe", "TOP1000"): 1.9}), "EPS_4")
+    assert report["verdict"] == "incomplete"
+    assert report["variants"][1]["error_type"] == "RuntimeError" and report["variants"][1]["rejected_by_brain"] is False
+
+
+def test_the_recent_year_variant_is_judged_on_the_test_block(settings):
+    _write_decision(settings.research_dir)
+    client = SettingsAwareMock({("testPeriod", "P1Y"): 1.6})
+    report = run_robustness_check(settings, client, "EPS_4")
+    recent = report["variants"][1]
+    assert recent["sharpe"] == 1.6 and recent["sharpe_ratio"] == 0.8
+    assert "period_start" in recent
 
 
 def test_an_incomplete_report_does_not_lift_an_earlier_fail(tmp_path):
@@ -135,7 +169,7 @@ def test_baseline_settings_come_from_the_brain_result_when_recorded(settings):
     assert report["base_settings_from"] == "brain_result"
     assert client.submitted == [
         {"universe": "TOP3000", "neutralization": "SECTOR", "decay": 10},
-        {"universe": "TOP1000", "neutralization": "INDUSTRY", "decay": 10},
+        {"universe": "TOP1000", "neutralization": "SECTOR", "decay": 10, "testPeriod": "P1Y"},
     ]
 
 

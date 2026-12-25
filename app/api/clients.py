@@ -373,6 +373,9 @@ class MockBrainClient(BrainClient):
             checks_failed=0,
             raw={"mode": "mock"},
         )
+        if _candidate_settings_override(candidate.metadata).get("testPeriod"):
+            metrics = self.results[simulation_id]
+            metrics.raw["test"] = {"sharpe": metrics.sharpe, "fitness": metrics.fitness, "turnover": metrics.turnover}
         return SimulationHandle(simulation_id=simulation_id, submitted_at=utc_now_iso(), metadata={"mode": "mock"})
 
     def poll(self, simulation_id: str) -> Dict[str, Any]:
@@ -430,6 +433,8 @@ def _candidate_settings_override(metadata: Dict[str, Any]) -> Dict[str, Any]:
         "maxTrade": "maxTrade",
         "max_position": "maxPosition",
         "maxPosition": "maxPosition",
+        "test_period": "testPeriod",
+        "testPeriod": "testPeriod",
     }
     return {
         aliases[key]: value
