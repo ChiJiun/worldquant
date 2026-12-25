@@ -52,6 +52,36 @@ MAX_RECENT_FAMILIES = 50
 MAX_NOTES_LISTED = 50
 # Expressions in ``recent_families`` are cut shorter than MAX_TEXT: the list is for spotting repeats.
 RECENT_FAMILY_TEXT = 300
+# Upper bound for the rendered brief (``render_brief``). Claude Code puts a Bash output longer than about
+# 30,000 characters (its default) in a file and shows the model only a preview; the VM tool guard does
+# not let the unattended researcher read that file, so a longer brief is a brief it never sees.
+MAX_BRIEF_CHARS = 20000
+# Room kept for the truncation record itself.
+TRUNCATION_RESERVE = 600
+# Key of the truncation record: the leading underscore sorts it before every other key, so it is at the
+# start of the printed (key-sorted) JSON.
+TRUNCATED_KEY = "_truncated"
+# When the brief is too long, every longer text (expressions, lessons) is first cut to this many characters.
+SHORT_TEXT = 300
+# What ``fit_brief`` cuts next, in order: (path to a list, entries kept at least). Entries are cut from the
+# end of each list: the oldest for ``recent_*``, ``research_notes`` and ``ga.runs``, the lowest-ranked for
+# ``top_families`` / ``stopped_families`` / ``saturated_families``, the last names alphabetically for the
+# gate's blocklists (the gate itself still checks every name).
+TRIM_STEPS: Tuple[Tuple[Tuple[str, ...], int], ...] = (
+    (("recent_families",), 20),
+    (("research_notes", "newest"), 10),
+    (("stopped_families",), 10),
+    (("ga", "runs"), 3),
+    (("research_gate", "invalid_fields"), 30),
+    (("research_gate", "invalid_operators"), 30),
+    (("recent_lessons",), 5),
+    (("recent_decisions",), 5),
+    (("saturated_families",), 3),
+    (("top_families",), 3),
+    (("recent_families",), 5),
+)
+# Kept when even emptying every list above is not enough.
+SKELETON_KEYS = ("generated_at", "family_count", "status_counts", "saturated_family_count", "stopped_family_count")
 
 
 def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: int = DEFAULT_RECENT) -> Dict[str, Any]:
@@ -84,7 +114,7 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
     for entry in recent_families:
         entry["budget_left"] = budget_left(usage.get(entry["family"], {}))
 
-    return {
+    brief = {
         "generated_at": utc_now_iso(),
         "family_count": len(families),
         "status_counts": dict(Counter(str(family.get("status") or "unknown") for family in families.values())),
@@ -107,6 +137,98 @@ def build_research_brief(research_dir: Path, *, top: int = DEFAULT_TOP, recent: 
         },
         "ga": summarize_ga_runs(research_dir),
     }
+    return fit_brief(brief)
+
+
+def render_brief(brief: Dict[str, Any]) -> str:
+    """The brief as ``research-brief`` prints it: compact JSON, keys sorted."""
+    return json.dumps(brief, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def fit_brief(brief: Dict[str, Any], max_chars: int = MAX_BRIEF_CHARS) -> Dict[str, Any]:
+    """Cut the brief until ``render_brief`` fits in ``max_chars``; the result always fits, whatever the input.
+
+    In order: every string value longer than ``SHORT_TEXT`` is shortened (dict keys are not), the
+    expressions in ``recent_families`` go (``top_families`` keeps its own), then entries are cut from the
+    end of each list in ``TRIM_STEPS`` order, never below that step's minimum. If that is still too long,
+    ``over_budget`` is true and the same lists are cut again in the same order, now below their minimums
+    (down to empty), only until the brief fits. If it still does not fit, only ``SKELETON_KEYS`` are kept,
+    then ``status_counts`` becomes the number of distinct statuses, and as a last resort the brief is
+    emptied. What was cut is recorded under ``_truncated``; a brief that fits is returned unchanged.
+    """
+    if max_chars <= TRUNCATION_RESERVE:
+        raise ValueError(f"max_chars must be above {TRUNCATION_RESERVE}")
+    if len(render_brief(brief)) <= max_chars:
+        return brief
+    limit = max_chars - TRUNCATION_RESERVE
+    truncated: Dict[str, Any] = {"max_chars": max_chars}
+    if _shorten_texts(brief, SHORT_TEXT):
+        truncated["texts_shortened_to"] = SHORT_TEXT
+    dropped_expressions = False
+    for entry in brief.get("recent_families") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("best"), dict) and "expression" in entry["best"]:
+            del entry["best"]["expression"]
+            dropped_expressions = True
+    if dropped_expressions:
+        truncated["recent_families_expressions_dropped"] = True
+    for path, keep in TRIM_STEPS:
+        _cut(brief, path, keep, limit, truncated)
+    over_budget = len(render_brief(brief)) > limit
+    if over_budget:
+        for path, _keep in TRIM_STEPS:
+            _cut(brief, path, 0, limit, truncated)
+        if len(render_brief(brief)) > limit:
+            brief = {key: brief[key] for key in SKELETON_KEYS if key in brief}
+            truncated["skeleton_only"] = True
+        if len(render_brief(brief)) > limit and isinstance(brief.get("status_counts"), dict):
+            # Status names are dict keys, which _shorten_texts leaves alone, and their number is unbounded.
+            brief["status_counts"] = {"distinct_statuses": len(brief["status_counts"])}
+            truncated["status_counts_summarized"] = True
+        if len(render_brief(brief)) > limit:
+            brief = {}
+            truncated["emptied"] = True
+    truncated["over_budget"] = over_budget
+    brief[TRUNCATED_KEY] = truncated
+    return brief
+
+
+def _cut(brief: Dict[str, Any], path: Tuple[str, ...], keep: int, limit: int, truncated: Dict[str, Any]) -> None:
+    items = _list_at(brief, path)
+    dropped = 0
+    while items is not None and len(items) > keep:
+        excess = len(render_brief(brief)) - limit
+        if excess <= 0:
+            break
+        # Drop the fewest tail entries whose rendered size (plus a comma each) covers the excess.
+        count, freed = 0, 0
+        while count < len(items) - keep and freed < excess:
+            count += 1
+            freed += len(render_brief(items[-count])) + 1
+        del items[-count:]
+        dropped += count
+    if dropped:
+        key = ".".join(path)
+        truncated[key] = truncated.get(key, 0) + dropped
+
+
+def _shorten_texts(value: Any, limit: int) -> bool:
+    """Cut every string longer than ``limit`` in place (marked like ``_text``); true if any was cut."""
+    changed = False
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+    for key, item in list(items):
+        if isinstance(item, str) and len(item) > limit:
+            value[key] = f"{item[:limit]}...[truncated {len(item) - limit} chars]"
+            changed = True
+        elif isinstance(item, (dict, list)):
+            changed = _shorten_texts(item, limit) or changed
+    return changed
+
+
+def _list_at(brief: Dict[str, Any], path: Tuple[str, ...]) -> Optional[List[Any]]:
+    value: Any = brief
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, list) else None
 
 
 def _rank_key(family: Dict[str, Any]) -> Tuple[int, float]:

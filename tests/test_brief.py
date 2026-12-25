@@ -341,7 +341,8 @@ def test_brief_caps_recent_families_and_notes_and_cuts_long_expressions(tmp_path
 
     research = tmp_path / "research"
     _write_memory(research, {})
-    rows = [_decision(index, f"f{index}", 0.1, expression="x" * (RECENT_FAMILY_TEXT + 5)) for index in range(MAX_RECENT_FAMILIES + 5)]
+    rows = [_decision(index, f"f{index}", 0.1) for index in range(MAX_RECENT_FAMILIES + 4)]
+    rows.append(_decision(MAX_RECENT_FAMILIES + 4, f"f{MAX_RECENT_FAMILIES + 4}", 0.1, expression="x" * (RECENT_FAMILY_TEXT + 5)))
     _write_csv(research / "logs" / "experiment_decisions.jsonl", rows)
     notes = research / "notes"
     notes.mkdir(parents=True)
@@ -380,3 +381,137 @@ def test_brief_lists_fields_and_operators_brain_rejected(tmp_path):
 
     assert gate["invalid_fields"] == ["target_price"]
     assert gate["invalid_operators"] == ["regression_neut"]
+
+
+def test_brief_fits_the_character_budget_by_cutting_oldest_entries_first(tmp_path):
+    from app.brief import MAX_BRIEF_CHARS, TRUNCATED_KEY, render_brief
+
+    research = tmp_path / "research"
+    _write_memory(research, {})
+    rows = [_decision(index, f"family_{index:03d}", 0.1, expression="rank(close) * " + "x" * 280) for index in range(80)]
+    _write_csv(research / "logs" / "experiment_decisions.jsonl", rows)
+
+    brief = build_research_brief(research, recent=100)
+
+    rendered = render_brief(brief)
+    assert len(rendered) <= MAX_BRIEF_CHARS and rendered.startswith('{"' + TRUNCATED_KEY + '"')
+    truncated = brief[TRUNCATED_KEY]
+    assert truncated["recent_families_expressions_dropped"] is True and truncated["over_budget"] is False
+    recent = brief["recent_families"]
+    assert recent[0]["family"] == "family_079" and "expression" not in recent[0]["best"]
+    assert len(recent) + truncated.get("recent_families", 0) == 50
+    assert brief["recent_decisions"][0]["candidate_id"] == "family_079_79"
+
+
+def test_small_brief_is_not_truncated(tmp_path):
+    from app.brief import TRUNCATED_KEY
+
+    research = tmp_path / "research"
+    _write_memory(research, {})
+    assert TRUNCATED_KEY not in build_research_brief(research)
+
+
+def test_fit_brief_shortens_texts_before_cutting_entries():
+    from app.brief import SHORT_TEXT, TRUNCATED_KEY, fit_brief
+
+    brief = {"top_families": [{"family": f"f{i}", "latest_lesson": {"summary": "s" * 1500}} for i in range(10)]}
+    fitted = fit_brief(brief, max_chars=6000)
+    assert len(fitted["top_families"]) == 10
+    assert fitted["top_families"][0]["latest_lesson"]["summary"].endswith("...[truncated 1200 chars]")
+    assert fitted[TRUNCATED_KEY] == {"max_chars": 6000, "texts_shortened_to": SHORT_TEXT, "over_budget": False}
+
+
+def test_fit_brief_always_fits_even_with_huge_unbounded_sections():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    def huge():
+        return {
+            "generated_at": "2026-12-25T00:00:00Z",
+            "family_count": 9,
+            "global_best": {"expression": "e" * 2000},
+            "research_gate": {"invalid_fields": [f"field_{i:04d}" for i in range(3000)], "invalid_operators": ["op"] * 500},
+            "ga": {"runs": [{"best": [{"expression": "g" * 2000}] * 3} for _ in range(10)]},
+            "top_families": [{"family": f"f{i}", "best": {"expression": "t" * 2000}} for i in range(10)],
+            "notes": "n" * 300,
+            "unlisted": [{"k": "v" * 200} for _ in range(200)],
+        }
+
+    for max_chars in (20000, 3000):
+        fitted = fit_brief(huge(), max_chars=max_chars)
+        assert len(render_brief(fitted)) <= max_chars
+        assert fitted[TRUNCATED_KEY]["over_budget"] is True
+    skeleton = fit_brief(huge(), max_chars=3000)
+    assert skeleton[TRUNCATED_KEY]["skeleton_only"] is True and skeleton["family_count"] == 9
+
+
+def test_fit_brief_respects_minimums_and_does_not_claim_dropped_expressions():
+    from app.brief import TRUNCATED_KEY, fit_brief
+
+    brief = {"recent_families": [{"family": f"f{i}", "best": None} for i in range(60)], "pad": "z" * 250}
+    fitted = fit_brief(brief, max_chars=1500)
+    truncated = fitted[TRUNCATED_KEY]
+    assert "recent_families_expressions_dropped" not in truncated
+    assert truncated["over_budget"] is False and len(fitted["recent_families"]) >= 5
+
+
+def test_research_brief_cli_prints_one_line_of_compact_json(settings, monkeypatch, capsys):
+    from app.cli import main
+
+    monkeypatch.chdir(settings.candidate_file.parent.parent)
+    settings.ensure_directories()
+    assert main(["research-brief"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and ", " not in out and json.loads(out)["family_count"] == 0
+
+
+def test_fit_brief_fits_even_when_status_counts_are_huge():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    for statuses in ({"s" * 30000: 1}, {f"status_{i:05d}": 1 for i in range(3000)}):
+        fitted = fit_brief({"family_count": 1, "status_counts": statuses, "recent_families": [{"family": "f"}] * 50})
+        assert len(render_brief(fitted)) <= 20000
+        assert fitted["status_counts"] == {"distinct_statuses": len(statuses)}
+        assert fitted[TRUNCATED_KEY]["status_counts_summarized"] is True and fitted["family_count"] == 1
+
+
+def test_fit_brief_empties_the_brief_as_a_last_resort():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    fitted = fit_brief({"generated_at": "g" * 5000}, max_chars=700)
+    assert len(render_brief(fitted)) <= 700
+    assert set(fitted) == {TRUNCATED_KEY} and fitted[TRUNCATED_KEY]["emptied"] is True
+
+
+def test_fit_brief_rejects_a_budget_below_the_truncation_reserve():
+    from app.brief import TRUNCATION_RESERVE, fit_brief
+
+    with pytest.raises(ValueError):
+        fit_brief({}, max_chars=TRUNCATION_RESERVE)
+
+
+def test_over_budget_cuts_below_minimums_only_until_it_fits():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    brief = {
+        "recent_families": [{"family": f"recent_{i:02d}", "pad": "r" * 60} for i in range(30)],
+        "top_families": [{"family": f"top_{i}", "pad": "t" * 60} for i in range(3)],
+    }
+    fitted = fit_brief(brief, max_chars=1000)
+    assert len(render_brief(fitted)) <= 1000
+    assert fitted[TRUNCATED_KEY]["over_budget"] is True
+    assert len(fitted["recent_families"]) < 5  # below its minimum
+    assert len(fitted["top_families"]) == 3  # later in the cut order, left whole
+
+
+def test_cut_drops_only_as_many_entries_as_the_excess_needs():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    # Big entries first, small ones at the tail: sizing the cut by the last entry used to drop dozens.
+    families = [{"family": f"big_{i:02d}", "pad": "b" * 250} for i in range(20)] + [{"family": f"s{i}"} for i in range(5)]
+    brief = {"top_families": families}
+    max_chars = len(render_brief(brief)) - 20  # 20 + TRUNCATION_RESERVE characters over the cut target
+    fitted = fit_brief(brief, max_chars=max_chars)
+    assert len(render_brief(fitted)) <= max_chars
+    dropped = fitted[TRUNCATED_KEY]["top_families"]
+    # ~620 characters to free: the 5 small tail entries (16 each with the comma), then 2 big ones (279 each).
+    assert dropped == 7 and len(fitted["top_families"]) == 18
