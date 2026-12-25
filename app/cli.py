@@ -315,7 +315,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except CLI_ERRORS as exc:
             return _report_error(exc)
         if (report.get(BRIEF_TRUNCATED_KEY) or {}).get("over_budget"):
-            print("warning: research-brief cut lists below their minimums to stay under its size limit; see _truncated", file=sys.stderr)
+            print("warning: research-brief dropped more than its usual minimums to stay under its size limit; see _truncated", file=sys.stderr)
         print(render_brief(report))
         return 0
 

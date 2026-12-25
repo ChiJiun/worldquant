@@ -411,14 +411,35 @@ def test_small_brief_is_not_truncated(tmp_path):
     assert TRUNCATED_KEY not in build_research_brief(research)
 
 
-def test_fit_brief_shortens_texts_before_cutting_entries():
+def test_fit_brief_cuts_entries_before_shortening_texts():
+    from app.brief import TRUNCATED_KEY, fit_brief
+
+    expression = "rank(" + "x" * 600 + ")"
+    brief = {"top_families": [{"family": f"f{i}", "best": {"expression": expression}} for i in range(10)]}
+    fitted = fit_brief(brief, max_chars=3000)
+    assert len(fitted["top_families"]) == 3  # cut to the step minimum ...
+    assert all(item["best"]["expression"] == expression for item in fitted["top_families"])  # ... texts whole
+    assert "texts_shortened_to" not in fitted[TRUNCATED_KEY]
+
+
+def test_fit_brief_shortens_texts_when_cutting_entries_is_not_enough():
     from app.brief import SHORT_TEXT, TRUNCATED_KEY, fit_brief
 
     brief = {"top_families": [{"family": f"f{i}", "latest_lesson": {"summary": "s" * 1500}} for i in range(10)]}
-    fitted = fit_brief(brief, max_chars=6000)
-    assert len(fitted["top_families"]) == 10
+    fitted = fit_brief(brief, max_chars=2000)
+    assert len(fitted["top_families"]) == 3
     assert fitted["top_families"][0]["latest_lesson"]["summary"].endswith("...[truncated 1200 chars]")
-    assert fitted[TRUNCATED_KEY] == {"max_chars": 6000, "texts_shortened_to": SHORT_TEXT, "over_budget": False}
+    assert fitted[TRUNCATED_KEY]["texts_shortened_to"] == SHORT_TEXT and fitted[TRUNCATED_KEY]["over_budget"] is False
+
+
+def test_shorten_texts_leaves_strings_the_marker_would_not_shorten():
+    from app.brief import SHORT_TEXT, _shorten_texts
+
+    value = {"near": "n" * (SHORT_TEXT + 1), "far": "f" * (SHORT_TEXT + 100)}
+    assert _shorten_texts(value, SHORT_TEXT) is True
+    assert value["near"] == "n" * (SHORT_TEXT + 1)
+    assert value["far"].endswith("...[truncated 100 chars]")
+    assert _shorten_texts({"near": "n" * (SHORT_TEXT + 1)}, SHORT_TEXT) is False
 
 
 def test_fit_brief_always_fits_even_with_huge_unbounded_sections():
