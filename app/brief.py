@@ -146,14 +146,18 @@ def render_brief(brief: Dict[str, Any]) -> str:
 
 
 def fit_brief(brief: Dict[str, Any], max_chars: int = MAX_BRIEF_CHARS) -> Dict[str, Any]:
-    """Cut the brief until ``render_brief`` fits in ``max_chars``; the result always fits.
+    """Cut the brief until ``render_brief`` fits in ``max_chars``; the result always fits, whatever the input.
 
-    In order: every text longer than ``SHORT_TEXT`` is shortened, the expressions in ``recent_families``
-    go (``top_families`` keeps its own), then entries are cut from the end of each list in ``TRIM_STEPS``
-    order, never below that step's minimum. If that is still too long, every one of those lists is
-    emptied, and as a last resort only ``SKELETON_KEYS`` are kept; ``over_budget`` is then true. What was
-    cut is recorded under ``_truncated``; a brief that fits is returned unchanged, without it.
+    In order: every string value longer than ``SHORT_TEXT`` is shortened (dict keys are not), the
+    expressions in ``recent_families`` go (``top_families`` keeps its own), then entries are cut from the
+    end of each list in ``TRIM_STEPS`` order, never below that step's minimum. If that is still too long,
+    ``over_budget`` is true and the same lists are cut again in the same order, now below their minimums
+    (down to empty), only until the brief fits. If it still does not fit, only ``SKELETON_KEYS`` are kept,
+    then ``status_counts`` becomes the number of distinct statuses, and as a last resort the brief is
+    emptied. What was cut is recorded under ``_truncated``; a brief that fits is returned unchanged.
     """
+    if max_chars <= TRUNCATION_RESERVE:
+        raise ValueError(f"max_chars must be above {TRUNCATION_RESERVE}")
     if len(render_brief(brief)) <= max_chars:
         return brief
     limit = max_chars - TRUNCATION_RESERVE
@@ -176,6 +180,13 @@ def fit_brief(brief: Dict[str, Any], max_chars: int = MAX_BRIEF_CHARS) -> Dict[s
         if len(render_brief(brief)) > limit:
             brief = {key: brief[key] for key in SKELETON_KEYS if key in brief}
             truncated["skeleton_only"] = True
+        if len(render_brief(brief)) > limit and isinstance(brief.get("status_counts"), dict):
+            # Status names are dict keys, which _shorten_texts leaves alone, and their number is unbounded.
+            brief["status_counts"] = {"distinct_statuses": len(brief["status_counts"])}
+            truncated["status_counts_summarized"] = True
+        if len(render_brief(brief)) > limit:
+            brief = {}
+            truncated["emptied"] = True
     truncated["over_budget"] = over_budget
     brief[TRUNCATED_KEY] = truncated
     return brief
@@ -188,9 +199,11 @@ def _cut(brief: Dict[str, Any], path: Tuple[str, ...], keep: int, limit: int, tr
         excess = len(render_brief(brief)) - limit
         if excess <= 0:
             break
-        # Drop about as many entries as the excess needs (at least one), so long lists cost few renders.
-        size = len(render_brief(items[-1])) + 1
-        count = min(len(items) - keep, max(1, excess // max(size, 1)))
+        # Drop the fewest tail entries whose rendered size (plus a comma each) covers the excess.
+        count, freed = 0, 0
+        while count < len(items) - keep and freed < excess:
+            count += 1
+            freed += len(render_brief(items[-count])) + 1
         del items[-count:]
         dropped += count
     if dropped:

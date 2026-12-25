@@ -462,3 +462,56 @@ def test_research_brief_cli_prints_one_line_of_compact_json(settings, monkeypatc
     assert main(["research-brief"]) == 0
     out = capsys.readouterr().out
     assert out.count("\n") == 1 and ", " not in out and json.loads(out)["family_count"] == 0
+
+
+def test_fit_brief_fits_even_when_status_counts_are_huge():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    for statuses in ({"s" * 30000: 1}, {f"status_{i:05d}": 1 for i in range(3000)}):
+        fitted = fit_brief({"family_count": 1, "status_counts": statuses, "recent_families": [{"family": "f"}] * 50})
+        assert len(render_brief(fitted)) <= 20000
+        assert fitted["status_counts"] == {"distinct_statuses": len(statuses)}
+        assert fitted[TRUNCATED_KEY]["status_counts_summarized"] is True and fitted["family_count"] == 1
+
+
+def test_fit_brief_empties_the_brief_as_a_last_resort():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    fitted = fit_brief({"generated_at": "g" * 5000}, max_chars=700)
+    assert len(render_brief(fitted)) <= 700
+    assert set(fitted) == {TRUNCATED_KEY} and fitted[TRUNCATED_KEY]["emptied"] is True
+
+
+def test_fit_brief_rejects_a_budget_below_the_truncation_reserve():
+    from app.brief import TRUNCATION_RESERVE, fit_brief
+
+    with pytest.raises(ValueError):
+        fit_brief({}, max_chars=TRUNCATION_RESERVE)
+
+
+def test_over_budget_cuts_below_minimums_only_until_it_fits():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    brief = {
+        "recent_families": [{"family": f"recent_{i:02d}", "pad": "r" * 60} for i in range(30)],
+        "top_families": [{"family": f"top_{i}", "pad": "t" * 60} for i in range(3)],
+    }
+    fitted = fit_brief(brief, max_chars=1000)
+    assert len(render_brief(fitted)) <= 1000
+    assert fitted[TRUNCATED_KEY]["over_budget"] is True
+    assert len(fitted["recent_families"]) < 5  # below its minimum
+    assert len(fitted["top_families"]) == 3  # later in the cut order, left whole
+
+
+def test_cut_drops_only_as_many_entries_as_the_excess_needs():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    # Big entries first, small ones at the tail: sizing the cut by the last entry used to drop dozens.
+    families = [{"family": f"big_{i:02d}", "pad": "b" * 250} for i in range(20)] + [{"family": f"s{i}"} for i in range(5)]
+    brief = {"top_families": families}
+    max_chars = len(render_brief(brief)) - 20  # 20 + TRUNCATION_RESERVE characters over the cut target
+    fitted = fit_brief(brief, max_chars=max_chars)
+    assert len(render_brief(fitted)) <= max_chars
+    dropped = fitted[TRUNCATED_KEY]["top_families"]
+    # ~620 characters to free: the 5 small tail entries (16 each with the comma), then 2 big ones (279 each).
+    assert dropped == 7 and len(fitted["top_families"]) == 18
