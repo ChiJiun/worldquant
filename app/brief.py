@@ -148,10 +148,11 @@ def render_brief(brief: Dict[str, Any]) -> str:
 def fit_brief(brief: Dict[str, Any], max_chars: int = MAX_BRIEF_CHARS) -> Dict[str, Any]:
     """Cut the brief until ``render_brief`` fits in ``max_chars``; the result always fits, whatever the input.
 
-    In order: every string value longer than ``SHORT_TEXT`` is shortened (dict keys are not), the
-    expressions in ``recent_families`` go (``top_families`` keeps its own), then entries are cut from the
-    end of each list in ``TRIM_STEPS`` order, never below that step's minimum. If that is still too long,
-    ``over_budget`` is true and the same lists are cut again in the same order, now below their minimums
+    In order: the expressions in ``recent_families`` go (``top_families`` keeps its own), then entries are
+    cut from the end of each list in ``TRIM_STEPS`` order, never below that step's minimum. Only if that is
+    still too long is every string value longer than ``SHORT_TEXT`` shortened (dict keys are not), so the
+    expressions a researcher may copy stay whole whenever cutting entries is enough. If it still does not
+    fit, ``over_budget`` is true and the same lists are cut again in the same order, now below their minimums
     (down to empty), only until the brief fits. If it still does not fit, only ``SKELETON_KEYS`` are kept,
     then ``status_counts`` becomes the number of distinct statuses, and as a last resort the brief is
     emptied. What was cut is recorded under ``_truncated``; a brief that fits is returned unchanged.
@@ -162,8 +163,6 @@ def fit_brief(brief: Dict[str, Any], max_chars: int = MAX_BRIEF_CHARS) -> Dict[s
         return brief
     limit = max_chars - TRUNCATION_RESERVE
     truncated: Dict[str, Any] = {"max_chars": max_chars}
-    if _shorten_texts(brief, SHORT_TEXT):
-        truncated["texts_shortened_to"] = SHORT_TEXT
     dropped_expressions = False
     for entry in brief.get("recent_families") or []:
         if isinstance(entry, dict) and isinstance(entry.get("best"), dict) and "expression" in entry["best"]:
@@ -173,6 +172,8 @@ def fit_brief(brief: Dict[str, Any], max_chars: int = MAX_BRIEF_CHARS) -> Dict[s
         truncated["recent_families_expressions_dropped"] = True
     for path, keep in TRIM_STEPS:
         _cut(brief, path, keep, limit, truncated)
+    if len(render_brief(brief)) > limit and _shorten_texts(brief, SHORT_TEXT):
+        truncated["texts_shortened_to"] = SHORT_TEXT
     over_budget = len(render_brief(brief)) > limit
     if over_budget:
         for path, _keep in TRIM_STEPS:
@@ -212,13 +213,18 @@ def _cut(brief: Dict[str, Any], path: Tuple[str, ...], keep: int, limit: int, tr
 
 
 def _shorten_texts(value: Any, limit: int) -> bool:
-    """Cut every string longer than ``limit`` in place (marked like ``_text``); true if any was cut."""
+    """Cut every string longer than ``limit`` in place (marked like ``_text``); true if any was cut.
+
+    A string is left whole when the marked version would not be shorter than it.
+    """
     changed = False
     items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
     for key, item in list(items):
         if isinstance(item, str) and len(item) > limit:
-            value[key] = f"{item[:limit]}...[truncated {len(item) - limit} chars]"
-            changed = True
+            shortened = f"{item[:limit]}...[truncated {len(item) - limit} chars]"
+            if len(shortened) < len(item):
+                value[key] = shortened
+                changed = True
         elif isinstance(item, (dict, list)):
             changed = _shorten_texts(item, limit) or changed
     return changed
