@@ -56,7 +56,7 @@ Stop:
 
 - Stop a family after five consecutive variants without meaningful Fitness improvement.
 - Stop a family when its root (the plainest form of the proxy) has |Sharpe| below 0.5, or when it has used its 8 live simulations; `simulate` enforces both, plus a hypothesis note before a family's first simulation, coarse `ts_*` windows and a blocklist of fields / operators BRAIN rejected (README "研究守門").
-- Run `robustness-check` (another universe and another neutralization, each keeping at least 70% of the Sharpe) before recommending a candidate; prefer the simplest variant within 0.1 Fitness of the family best.
+- Run `robustness-check` (another universe keeping at least 70% of the Sharpe, and the most recent two years via BRAIN's `testPeriod` keeping at least 50%) before recommending a candidate; prefer the simplest variant within 0.1 Fitness of the family best.
 - Stop if the same dominant failure repeats three times.
 - Stop if metrics only trade off without net improvement.
 

@@ -1,8 +1,15 @@
 """``robustness-check``: re-simulate one recorded alpha under changed settings before it may be submitted.
 
-An alpha tuned on one universe and one neutralization can owe its Sharpe to that setup. The check
-re-runs the same expression on a different universe and a different neutralization and passes only
-when every variant keeps at least ``ROBUSTNESS_MIN_RATIO`` of the original Sharpe. The baseline settings
+An alpha tuned on one universe and one stretch of history can owe its Sharpe to that setup. The check
+re-runs the same expression on a different universe, and once more with BRAIN's ``testPeriod`` set so
+BRAIN reports the most recent two years separately (the ``test`` block of the result). It passes only
+when the universe variant keeps at least ``ROBUSTNESS_MIN_RATIO`` of the original Sharpe and the Sharpe
+of the recent years is at least ``RECENT_MIN_RATIO`` of it: two years and a lower bar because a Sharpe
+estimated from one year has a standard error of about 1, which would fail many alphas that did not decay.
+The recent years are not truly out of sample, since the alpha was chosen on the full period, but a signal
+whose Sharpe comes from the early years shows up here. A neutralization variant
+used to be the second check; it tested nothing for expressions that already call ``group_neutralize``
+by industry or subindustry, because the setting is applied on top of an already neutral signal. The baseline settings
 are the ones BRAIN reported for the original result (``metrics.raw.settings``), so CLI overrides used at
 ``simulate`` time carry over; without them the candidate's ``simulation_settings`` on top of the current
 settings are used. A variant BRAIN rejects fails the check; a variant that never got a verdict (login,
@@ -27,18 +34,33 @@ from app.research_paths import research_paths
 from app.simulator import SimulateRunner
 
 ROBUSTNESS_MIN_RATIO = 0.7
+RECENT_TEST_PERIOD = "P2Y"
+RECENT_MIN_RATIO = 0.5
 PASS = "pass"
 FAIL = "fail"
 INCOMPLETE = "incomplete"
 
 
 def robustness_variants(base_settings: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Two variants: another universe and another neutralization than the alpha was simulated with."""
+    """Two variants: another universe, and the most recent two years held out as BRAIN's test period.
+
+    A variant with ``stats`` is judged on that block of the BRAIN result (``raw[stats]``) instead of the
+    in-sample metrics, which ``testPeriod`` leaves unchanged; ``min_ratio`` is the share of the base
+    Sharpe the variant must keep.
+    """
     universe = str(base_settings.get("universe") or "").upper()
-    neutralization = str(base_settings.get("neutralization") or "").upper()
     return [
-        {"name": "universe", "settings": {"universe": "TOP3000" if universe == "TOP1000" else "TOP1000"}},
-        {"name": "neutralization", "settings": {"neutralization": "INDUSTRY" if neutralization == "SECTOR" else "SECTOR"}},
+        {
+            "name": "universe",
+            "settings": {"universe": "TOP3000" if universe == "TOP1000" else "TOP1000"},
+            "min_ratio": ROBUSTNESS_MIN_RATIO,
+        },
+        {
+            "name": "recent_years",
+            "settings": {"testPeriod": RECENT_TEST_PERIOD},
+            "stats": "test",
+            "min_ratio": RECENT_MIN_RATIO,
+        },
     ]
 
 
@@ -94,13 +116,21 @@ def run_robustness_check(
             family=str(row.get("family") or "manual"),
             metadata={"simulation_settings": variant_settings},
         )
-        entry: Dict[str, Any] = {"name": variant["name"], "settings": variant["settings"]}
+        entry: Dict[str, Any] = {"name": variant["name"], "settings": variant["settings"], "min_ratio": variant["min_ratio"]}
         try:
             handle, terminal = runner.submit_and_wait(candidate)
             alpha = str(terminal.get("alpha") or terminal.get("alpha_id") or handle.simulation_id)
             result = client.fetch_result(alpha).as_dict()
-            entry.update({name: result.get(name) for name in ("alpha_id", "sharpe", "fitness", "turnover")})
-            sharpe = _number(result.get("sharpe"))
+            entry["alpha_id"] = result.get("alpha_id")
+            stats = result
+            if variant.get("stats"):
+                raw_result = result.get("raw") if isinstance(result.get("raw"), dict) else {}
+                stats = raw_result.get(variant["stats"]) if isinstance(raw_result.get(variant["stats"]), dict) else {}
+                if _number(stats.get("sharpe")) is None:
+                    raise RuntimeError(f"BRAIN returned no {variant['stats']} block with a Sharpe for {alpha}")
+                entry["period_start"] = stats.get("startDate")
+            entry.update({name: stats.get(name) for name in ("sharpe", "fitness", "turnover")})
+            sharpe = _number(stats.get("sharpe"))
             entry["sharpe_ratio"] = round(sharpe / base_sharpe, 4) if sharpe is not None and base_sharpe else None
         except Exception as exc:  # the report keeps why; BRAIN rejections fail, anything else is incomplete
             entry.update(
@@ -140,7 +170,10 @@ def _verdict(base_sharpe: float, variants: List[Dict[str, Any]]) -> str:
     if base_sharpe <= 0 or any(entry.get("rejected_by_brain") for entry in variants):
         return FAIL
     ratios = [entry.get("sharpe_ratio") for entry in variants]
-    if any(ratio is not None and ratio < ROBUSTNESS_MIN_RATIO for ratio in ratios):
+    if any(
+        entry.get("sharpe_ratio") is not None and entry["sharpe_ratio"] < entry.get("min_ratio", ROBUSTNESS_MIN_RATIO)
+        for entry in variants
+    ):
         return FAIL
     if any(ratio is None for ratio in ratios):
         return INCOMPLETE
