@@ -10,6 +10,7 @@ import requests
 from app.api import RateLimiter, build_client
 from app.attribution import build_attribution
 from app.brief import DEFAULT_RECENT, DEFAULT_TOP, MAX_LIMIT, build_research_brief, render_brief
+from app.brief import TRUNCATED_KEY as BRIEF_TRUNCATED_KEY
 from app.ga import GaParams, GaRunner
 from app.config import Settings
 from app.correlations import fetch_correlations
@@ -313,6 +314,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             report = build_research_brief(settings.research_dir, top=args.top, recent=args.recent)
         except CLI_ERRORS as exc:
             return _report_error(exc)
+        if (report.get(BRIEF_TRUNCATED_KEY) or {}).get("over_budget"):
+            print("warning: research-brief emptied whole sections to stay under its size limit", file=sys.stderr)
         print(render_brief(report))
         return 0
 

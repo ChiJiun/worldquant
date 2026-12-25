@@ -384,7 +384,7 @@ def test_brief_lists_fields_and_operators_brain_rejected(tmp_path):
 
 
 def test_brief_fits_the_character_budget_by_cutting_oldest_entries_first(tmp_path):
-    from app.brief import MAX_BRIEF_CHARS, render_brief
+    from app.brief import MAX_BRIEF_CHARS, TRUNCATED_KEY, render_brief
 
     research = tmp_path / "research"
     _write_memory(research, {})
@@ -393,26 +393,72 @@ def test_brief_fits_the_character_budget_by_cutting_oldest_entries_first(tmp_pat
 
     brief = build_research_brief(research, recent=100)
 
-    assert len(render_brief(brief)) <= MAX_BRIEF_CHARS
-    truncated = brief["truncated"]
+    rendered = render_brief(brief)
+    assert len(rendered) <= MAX_BRIEF_CHARS and rendered.startswith('{"' + TRUNCATED_KEY + '"')
+    truncated = brief[TRUNCATED_KEY]
     assert truncated["recent_families_expressions_dropped"] is True and truncated["over_budget"] is False
     recent = brief["recent_families"]
     assert recent[0]["family"] == "family_079" and "expression" not in recent[0]["best"]
     assert len(recent) + truncated.get("recent_families", 0) == 50
-    # any cut of recent_decisions is from the oldest end
     assert brief["recent_decisions"][0]["candidate_id"] == "family_079_79"
 
 
 def test_small_brief_is_not_truncated(tmp_path):
+    from app.brief import TRUNCATED_KEY
+
     research = tmp_path / "research"
     _write_memory(research, {})
-    assert "truncated" not in build_research_brief(research)
+    assert TRUNCATED_KEY not in build_research_brief(research)
 
 
-def test_fit_brief_respects_minimums_and_reports_over_budget():
-    from app.brief import fit_brief
+def test_fit_brief_shortens_texts_before_cutting_entries():
+    from app.brief import SHORT_TEXT, TRUNCATED_KEY, fit_brief
 
-    brief = {"recent_families": [{"family": f"f{i}", "best": {"expression": "y" * 50}} for i in range(30)], "blob": "z" * 3000}
-    fitted = fit_brief(brief, max_chars=1000)
-    assert len(fitted["recent_families"]) == 5
-    assert fitted["truncated"]["recent_families"] == 25 and fitted["truncated"]["over_budget"] is True
+    brief = {"top_families": [{"family": f"f{i}", "latest_lesson": {"summary": "s" * 1500}} for i in range(10)]}
+    fitted = fit_brief(brief, max_chars=6000)
+    assert len(fitted["top_families"]) == 10
+    assert fitted["top_families"][0]["latest_lesson"]["summary"].endswith("...[truncated 1200 chars]")
+    assert fitted[TRUNCATED_KEY] == {"max_chars": 6000, "texts_shortened_to": SHORT_TEXT, "over_budget": False}
+
+
+def test_fit_brief_always_fits_even_with_huge_unbounded_sections():
+    from app.brief import TRUNCATED_KEY, fit_brief, render_brief
+
+    def huge():
+        return {
+            "generated_at": "2026-12-25T00:00:00Z",
+            "family_count": 9,
+            "global_best": {"expression": "e" * 2000},
+            "research_gate": {"invalid_fields": [f"field_{i:04d}" for i in range(3000)], "invalid_operators": ["op"] * 500},
+            "ga": {"runs": [{"best": [{"expression": "g" * 2000}] * 3} for _ in range(10)]},
+            "top_families": [{"family": f"f{i}", "best": {"expression": "t" * 2000}} for i in range(10)],
+            "notes": "n" * 300,
+            "unlisted": [{"k": "v" * 200} for _ in range(200)],
+        }
+
+    for max_chars in (20000, 3000):
+        fitted = fit_brief(huge(), max_chars=max_chars)
+        assert len(render_brief(fitted)) <= max_chars
+        assert fitted[TRUNCATED_KEY]["over_budget"] is True
+    skeleton = fit_brief(huge(), max_chars=3000)
+    assert skeleton[TRUNCATED_KEY]["skeleton_only"] is True and skeleton["family_count"] == 9
+
+
+def test_fit_brief_respects_minimums_and_does_not_claim_dropped_expressions():
+    from app.brief import TRUNCATED_KEY, fit_brief
+
+    brief = {"recent_families": [{"family": f"f{i}", "best": None} for i in range(60)], "pad": "z" * 250}
+    fitted = fit_brief(brief, max_chars=1500)
+    truncated = fitted[TRUNCATED_KEY]
+    assert "recent_families_expressions_dropped" not in truncated
+    assert truncated["over_budget"] is False and len(fitted["recent_families"]) >= 5
+
+
+def test_research_brief_cli_prints_one_line_of_compact_json(settings, monkeypatch, capsys):
+    from app.cli import main
+
+    monkeypatch.chdir(settings.candidate_file.parent.parent)
+    settings.ensure_directories()
+    assert main(["research-brief"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and ", " not in out and json.loads(out)["family_count"] == 0
