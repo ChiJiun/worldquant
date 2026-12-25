@@ -365,15 +365,15 @@ C:\Users\USER\anaconda3\python.exe -m app simulate --limit 1
 - 次數與 root 是用 family 名稱計算的，換一個名稱並寫好假設筆記就會重新拿到 8 次，這只靠 skill 規定約束。
 - 黑名單不分 region、delay 或帳號權限。從沒成功過的名稱會一直被擋；確定可以用時，人工用 `--skip-research-gate` 跑成功一次就會解除。
 
-穩健性檢查：把一條已記錄的 alpha 換 universe 重跑一次、再設 BRAIN 的 `testPeriod` 單獨看最近一年重跑一次，會打 live BRAIN API（2 次 simulate）：
+穩健性檢查：把一條已記錄的 alpha 換 universe 重跑一次、再設 BRAIN 的 `testPeriod` 單獨看最近兩年重跑一次，會打 live BRAIN API（2 次 simulate）：
 
 ```powershell
 C:\Users\USER\anaconda3\python.exe -m app robustness-check --candidate-id EPS_PRICE_YIELD_004
 ```
 
-- 從 `experiment_decisions.jsonl` 找這個 candidate 最新一筆有 Sharpe 的 live 列（同名 candidate 有多條時用 `--result-id` 指定），基準設定用 BRAIN 對原結果回報的設定（`metrics.raw.settings`，`simulate` 時的 CLI 覆寫也包含在內），沒有這個欄位時用 candidate metadata 的 `simulation_settings` 加上目前設定（報告的 `base_settings_from` 是 `brain_result` 或 `candidate_metadata`）；再分別改成另一個 universe（原本 TOP1000 就改 TOP3000，否則改 TOP1000），以及加上 `testPeriod=P1Y`（`RECENT_TEST_PERIOD`；BRAIN 會把最後一年另外算成結果裡的 `test` 區塊，in-sample 指標不變，這個變體用 `test` 區塊的 Sharpe 判斷，報告記 `period_start`）。
-- 最近一年不是真正的樣本外：alpha 是看完整期間選出來的；但 Sharpe 主要來自早期年份、最近一年明顯變差的訊號會在這裡被擋。原本的第二個變體是換中性化，但研究員的 expression 多半已經用 `group_neutralize` 在 industry / subindustry 內中性化，設定層換成 SECTOR 結果完全相同，等於沒測，所以改掉了。這個變更前寫入的舊報告仍是換中性化的版本，`select-alphas` 照樣採用它們的 `pass` / `fail`。
-- 兩個變體的 Sharpe（最近一年變體用 `test` 區塊）都至少保有原本的 70%（`ROBUSTNESS_MIN_RATIO`）、且原本的 Sharpe 為正才算 `pass`；原本的 Sharpe 不是正的、任一變體被 BRAIN 拒收或比例低於 70% 是 `fail`；變體沒拿到 BRAIN 的判斷（登入、網路、逾時，或結果沒有帶 Sharpe 的 `test` 區塊）而其他條件都沒失敗時是 `incomplete`，不擋任何東西，之後可以重跑。
+- 從 `experiment_decisions.jsonl` 找這個 candidate 最新一筆有 Sharpe 的 live 列（同名 candidate 有多條時用 `--result-id` 指定），基準設定用 BRAIN 對原結果回報的設定（`metrics.raw.settings`，`simulate` 時的 CLI 覆寫也包含在內），沒有這個欄位時用 candidate metadata 的 `simulation_settings` 加上目前設定（報告的 `base_settings_from` 是 `brain_result` 或 `candidate_metadata`）；再分別改成另一個 universe（原本 TOP1000 就改 TOP3000，否則改 TOP1000），以及加上 `testPeriod=P2Y`（`RECENT_TEST_PERIOD`；BRAIN 會把最後兩年另外算成結果裡的 `test` 區塊，in-sample 指標不變，這個變體用 `test` 區塊的 Sharpe 判斷，報告記 `period_start`）。
+- 最近兩年不是真正的樣本外：alpha 是看完整期間選出來的；但 Sharpe 主要來自早期年份、最近明顯變差的訊號會在這裡被擋。用兩年、門檻 50%，是因為只用一年估的 Sharpe 標準誤約 1，70% 門檻會誤擋很多沒有變差的 alpha。原本的第二個變體是換中性化，但研究員的 expression 多半已經用 `group_neutralize` 在 industry / subindustry 內中性化，設定層換成 SECTOR 結果完全相同，等於沒測，所以改掉了。這個變更前寫入的舊報告仍是換中性化的版本，`select-alphas` 照樣採用它們的 `pass` / `fail`。
+- universe 變體的 Sharpe 至少保有原本的 70%（`ROBUSTNESS_MIN_RATIO`）、最近兩年變體（用 `test` 區塊）至少 50%（`RECENT_MIN_RATIO`），且原本的 Sharpe 為正才算 `pass`；原本的 Sharpe 不是正的、任一變體被 BRAIN 拒收或比例低於自己的門檻（報告每個變體記 `min_ratio`）是 `fail`；變體沒拿到 BRAIN 的判斷（登入、網路、逾時，或結果沒有帶 Sharpe 的 `test` 區塊）而其他條件都沒失敗時是 `incomplete`，不擋任何東西，之後可以重跑。
 - 報告附加到 `research/logs/robustness_reports.jsonl`。變體不是研究輪次，不寫 decisions log、family memory 與 passed / failed CSV，所以不佔 family 的 8 次。`select-alphas` 會擋最新一份 `pass` / `fail` 的 live 報告是 `fail` 的 alpha（`incomplete` 報告不算，所以重跑時斷線不會解除先前的 `fail`；見 Submit Queue Gate）。
 - dry-run / mock 下沒帶 `--allow-mock` 會以 exit code 2 拒絕；帶了會接受 `source=mock` 的 decisions 列（例如前一步 `simulate --allow-mock` 寫的），寫出的報告標 `source=mock`，`select-alphas` 不採用。同樣只對暫存的 `WQ_RESEARCH_DIR` 跑。
 

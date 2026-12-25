@@ -110,7 +110,7 @@ def make_parser() -> argparse.ArgumentParser:
 
     robust = subparsers.add_parser(
         "robustness-check",
-        help="Re-simulate one recorded alpha on another universe and neutralization (live BRAIN API, 2 simulations)",
+        help="Re-simulate one recorded alpha on another universe and with the most recent two years held out via testPeriod (live BRAIN API, 2 simulations)",
     )
     robust.add_argument("--candidate-id", required=True, help="Candidate id of a live decision row with metrics")
     robust.add_argument("--result-id", default=None, help="BRAIN alpha id to pick when the candidate id was reused")
